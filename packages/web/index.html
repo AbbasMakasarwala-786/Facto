@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Facto</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="btn-toggle-pm" type="button" title="Toggle Product Manager pane (50%)">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="1.5" y="2" width="13" height="12" rx="1.5" />
+              <line x1="6.5" y1="2" x2="6.5" y2="14" />
+            </svg>
+          </button>
+          <button class="brand-btn" id="btn-home" type="button">
+            <svg width="17" height="17" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <path d="M4 17H20M4 32H20M4 47H20M25.5 10V54" stroke="currentColor" stroke-width="5" stroke-linecap="butt" />
+              <path d="M31 17H34.5Q38 17 40 20.5L46 32M31 47H34.5Q38 47 40 43.5L46 32M31 32H52.5" stroke="#34D399" stroke-width="5" stroke-linecap="butt" stroke-linejoin="round" />
+              <polygon points="51,23 62,32 51,41" fill="#34D399" />
+            </svg>
+            <span>Facto</span>
+          </button>
+          <span class="sep" aria-hidden="true">/</span>
+          <span class="repo-status font-mono" id="topbar-repo-meta">Loading repo...</span>
+        </div>
+
+        <div class="topbar-right">
+          <span class="conn-indicator font-mono" id="live-indicator" title="Live daemon SSE stream">
+            <span class="dot ok"></span>
+            <span id="live-status-text">live</span>
+          </span>
+          <button class="bar-btn font-mono" id="btn-usage-status" type="button" title="Connected CLI usage, credits & auto-resume queue">
+            <span class="dot ok" id="usage-status-dot"></span>
+            <span id="usage-status-label">usage</span>
+          </button>
+          <button class="bar-btn warn hidden" id="btn-needs-filter" type="button">
+            <span class="dot warn"></span>
+            <span id="needs-count-label">0 needs input</span>
+          </button>
+          <button class="bar-btn primary" id="btn-open-new-task" type="button">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <line x1="8" y1="3" x2="8" y2="13" />
+              <line x1="3" y1="8" x2="13" y2="8" />
+            </svg>
+            <span>New Task</span>
+          </button>
+          <button class="bar-btn" id="btn-open-settings" type="button" title="Global Settings, CLIs & Mega Memory">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <circle cx="8" cy="8" r="2.2" />
+              <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke-linecap="round" />
+            </svg>
+            <span>Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="viewport" id="root-view"></main>
+    </div>
+
+    <!-- Compact New Task Dialog -->
+    <div class="dialog-backdrop hidden" id="new-task-modal">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="new-task-title">
+        <div class="dialog-head">
+          <h2 id="new-task-title">New Task</h2>
+          <button class="icon-btn" id="btn-close-new-task" type="button" aria-label="Close">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <line x1="4" y1="4" x2="12" y2="12" />
+              <line x1="12" y1="4" x2="4" y2="12" />
+            </svg>
+          </button>
+        </div>
+        <form id="new-task-form" class="dialog-body">
+          <label class="field">
+            <span>Repository / Project</span>
+            <select name="projectId" id="new-task-project"></select>
+          </label>
+          <label class="field">
+            <span>Title</span>
+            <input type="text" name="title" required placeholder="Short imperative task title" />
+          </label>
+          <label class="field">
+            <span>Expected Outcome / Goal</span>
+            <textarea name="goal" rows="3" required placeholder="Describe what should happen and how to verify it..."></textarea>
+          </label>
+          <div class="field-2">
+            <label class="field">
+              <span>Allowed Paths</span>
+              <input type="text" name="allowedPaths" class="font-mono" value="**" />
+            </label>
+            <label class="field">
+              <span>Start Stage</span>
+              <select name="stageId" id="new-task-stage"></select>
+            </label>
+          </div>
+          <div class="dialog-foot">
+            <button class="btn" id="btn-cancel-new-task" type="button">Cancel</button>
+            <button class="btn primary" type="submit">Create &amp; Run</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
