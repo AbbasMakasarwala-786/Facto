@@ -1,0 +1,9 @@
+{
+  "name": "@facto/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "facto": "./src/main.ts",
+    "factory": "./src/main.ts"
+  }
+}
