@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Parallel agent factory lanes -->
+  <path d="M4 17H20M4 32H20M4 47H20" stroke="#F4F4F5" stroke-width="4.5" stroke-linecap="butt" />
+  <!-- Deterministic verification gate -->
+  <path d="M25.5 10V54" stroke="#F4F4F5" stroke-width="4.5" stroke-linecap="butt" />
+  <!-- Converging verified output into main -->
+  <path d="M31 17H34.5Q38 17 40 20.5L46 32M31 47H34.5Q38 47 40 43.5L46 32M31 32H52.5" stroke="#34D399" stroke-width="4.5" stroke-linecap="butt" stroke-linejoin="round" />
+  <!-- Continuous shipping head -->
+  <polygon points="51,23.5 61.5,32 51,40.5" fill="#34D399" />
+</svg>
