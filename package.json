@@ -1,0 +1,29 @@
+{
+  "name": "facto",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source, local-first multi-agent software factory for orchestrating coding CLIs from Product Manager intent to verified merges on main.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AbbasMakasarwala-786/Facto.git"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "facto": "./bin/facto",
+    "factory": "./bin/factory"
+  },
+  "scripts": {
+    "doctor": "node --no-warnings ./packages/cli/src/main.ts doctor",
+    "init": "node --no-warnings ./packages/cli/src/main.ts init",
+    "up": "node --no-warnings ./packages/cli/src/main.ts up",
+    "facto": "node --no-warnings ./packages/cli/src/main.ts",
+    "test": "node --no-warnings --test tests/*.test.ts"
+  },
+  "workspaces": [
+    "packages/*"
+  ]
+}
