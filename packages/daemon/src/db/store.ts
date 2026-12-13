@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   CanonicalEventEnvelope,
   HandoffPacket,
+  McpConnectorSpec,
   MemoryCard,
+  SkillSpec,
   TaskSpec,
   TaskStatus,
 } from '../../../schemas/src/index.ts';
@@ -345,6 +347,34 @@ export class FactoryStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_quota_resume_status ON quota_resume_schedules(status, resume_at ASC);
+
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        instructions TEXT NOT NULL DEFAULT '',
+        source_path TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_connectors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        transport TEXT NOT NULL DEFAULT 'stdio',
+        command TEXT,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        url TEXT,
+        env_keys_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Additive safe column migrations
@@ -1410,5 +1440,317 @@ export class FactoryStore {
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
+  }
+
+  // ---- Skills & MCP Connectors Registry ----
+
+  public ensureBuiltinCatalogs(): void {
+    const now = new Date().toISOString();
+    const skillCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as { c: number } | undefined)?.c ?? 0,
+    );
+    if (skillCount === 0) {
+      const builtinSkills: Array<Omit<SkillSpec, 'createdAt' | 'updatedAt'>> = [
+        {
+          id: 'repo-map',
+          name: 'Repo Map',
+          description: 'Read symbol-indexed repository map before exploring files.',
+          instructions: 'Inspect the provided Repo Map first to locate exact files and symbols before editing.',
+          tags: ['context', 'planning'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'memory-lookup',
+          name: 'Memory Lookup',
+          description: 'Honor verified Product, Taste, and Architecture memory rules.',
+          instructions: 'Check and follow all verified Product Memory and User Taste rules before proposing changes.',
+          tags: ['memory', 'pm'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'code-edit',
+          name: 'Surgical Code Edit',
+          description: 'Make minimal, scoped changes strictly inside allowed_paths.',
+          instructions: 'Keep edits minimal, clean, and strictly scoped inside allowed_paths with zero unrelated refactors.',
+          tags: ['build'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'unit-test',
+          name: 'Unit Test Authoring',
+          description: 'Write and run focused automated tests covering edge cases.',
+          instructions: 'Add or update focused automated tests for every behavior change and verify all tests pass.',
+          tags: ['build', 'testing'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'pre-gate',
+          name: '0-Token Pre-Gate',
+          description: 'Run deterministic lint, typecheck, and tests before AI review.',
+          instructions: 'Ensure all deterministic lint, typecheck, and test checks pass cleanly before requesting review.',
+          tags: ['gate', 'testing'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'diff-audit',
+          name: 'Diff Quality Audit',
+          description: 'Review git diff for correctness, readability, and regressions.',
+          instructions: 'Audit the git diff line-by-line for bugs, clarity, edge-case handling, and contract adherence.',
+          tags: ['review'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'security-audit',
+          name: 'Security Audit',
+          description: 'Check auth, secret hygiene, injection vectors, and input validation.',
+          instructions: 'Inspect diff for auth bypasses, secret leaks, command/SQL injection, and unsafe input handling.',
+          tags: ['review', 'security'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'playwright-uat',
+          name: 'UI / Browser UAT',
+          description: 'Verify visual layout, accessibility, and interactive flows.',
+          instructions: 'Verify UI hierarchy, responsive behavior, and interactive states without console errors.',
+          tags: ['review', 'ui'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'merge-queue',
+          name: 'Serialized Merge Queue',
+          description: 'Rebase onto main, re-verify checks, and land cleanly.',
+          instructions: 'Rebase onto the latest base branch, re-run verification checks, and merge cleanly without conflicts.',
+          tags: ['deploy'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'post-deploy-watch',
+          name: 'Post-Deploy Watch',
+          description: 'Verify health checks and error telemetry after landing.',
+          instructions: 'Confirm service health endpoints and error telemetry stay clean after merge/deploy.',
+          tags: ['deploy'],
+          enabled: true,
+          builtIn: true,
+        },
+      ];
+      for (const sk of builtinSkills) {
+        this.upsertSkill({ ...sk, createdAt: now, updatedAt: now });
+      }
+    }
+
+    const mcpCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM mcp_connectors').get() as { c: number } | undefined)?.c ?? 0,
+    );
+    if (mcpCount === 0) {
+      const builtinMcps: Array<Omit<McpConnectorSpec, 'createdAt' | 'updatedAt'>> = [
+        {
+          id: 'factory-mcp',
+          name: 'Facto PM & Memory MCP',
+          description: 'Built-in read-only ask_pm() and Product Memory lookup server.',
+          transport: 'stdio',
+          command: 'node',
+          args: ['packages/daemon/src/pm/mcp-server.ts'],
+          envKeys: [],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'github-mcp',
+          name: 'GitHub MCP',
+          description: 'Issues, PRs, reviews, and repository metadata via GitHub API.',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          envKeys: ['GITHUB_TOKEN'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'playwright-mcp',
+          name: 'Playwright MCP',
+          description: 'Headless browser automation and DOM/visual inspection.',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@playwright/mcp@latest'],
+          envKeys: [],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'sentry-mcp',
+          name: 'Sentry MCP',
+          description: 'Inspect production exceptions and stack traces.',
+          transport: 'http',
+          url: 'https://mcp.sentry.dev/mcp',
+          args: [],
+          envKeys: ['SENTRY_AUTH_TOKEN'],
+          enabled: false,
+          builtIn: true,
+        },
+        {
+          id: 'grafana-mcp',
+          name: 'Grafana MCP',
+          description: 'Query metrics, alerts, and post-deploy dashboards.',
+          transport: 'http',
+          url: 'http://127.0.0.1:8000/mcp',
+          args: [],
+          envKeys: ['GRAFANA_API_KEY'],
+          enabled: false,
+          builtIn: true,
+        },
+      ];
+      for (const m of builtinMcps) {
+        this.upsertMcpConnector({ ...m, createdAt: now, updatedAt: now });
+      }
+    }
+  }
+
+  public listSkills(onlyEnabled = false): SkillSpec[] {
+    const rows = (
+      onlyEnabled
+        ? this.db.prepare('SELECT * FROM skills WHERE enabled = 1 ORDER BY built_in DESC, name ASC').all()
+        : this.db.prepare('SELECT * FROM skills ORDER BY built_in DESC, name ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      instructions: String(r.instructions ?? ''),
+      sourcePath: r.source_path ? String(r.source_path) : undefined,
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  public getSkill(id: string): SkillSpec | null {
+    const r = this.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      instructions: String(r.instructions ?? ''),
+      sourcePath: r.source_path ? String(r.source_path) : undefined,
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  public upsertSkill(skill: SkillSpec): SkillSpec {
+    const now = new Date().toISOString();
+    const createdAt = skill.createdAt ?? now;
+    const updatedAt = skill.updatedAt ?? now;
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO skills
+          (id, name, description, instructions, source_path, tags_json, enabled, built_in, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        skill.id,
+        skill.name,
+        skill.description ?? '',
+        skill.instructions ?? '',
+        skill.sourcePath ?? null,
+        JSON.stringify(skill.tags ?? []),
+        skill.enabled ? 1 : 0,
+        skill.builtIn ? 1 : 0,
+        createdAt,
+        updatedAt,
+      );
+    return { ...skill, createdAt, updatedAt };
+  }
+
+  public deleteSkill(id: string): void {
+    this.db.prepare('DELETE FROM skills WHERE id = ?').run(id);
+  }
+
+  public listMcpConnectors(onlyEnabled = false): McpConnectorSpec[] {
+    const rows = (
+      onlyEnabled
+        ? this.db.prepare('SELECT * FROM mcp_connectors WHERE enabled = 1 ORDER BY built_in DESC, name ASC').all()
+        : this.db.prepare('SELECT * FROM mcp_connectors ORDER BY built_in DESC, name ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      transport: (String(r.transport) === 'http' ? 'http' : 'stdio') as 'stdio' | 'http',
+      command: r.command ? String(r.command) : undefined,
+      args: JSON.parse(String(r.args_json ?? '[]')) as string[],
+      url: r.url ? String(r.url) : undefined,
+      envKeys: JSON.parse(String(r.env_keys_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  public getMcpConnector(id: string): McpConnectorSpec | null {
+    const r = this.db.prepare('SELECT * FROM mcp_connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      transport: (String(r.transport) === 'http' ? 'http' : 'stdio') as 'stdio' | 'http',
+      command: r.command ? String(r.command) : undefined,
+      args: JSON.parse(String(r.args_json ?? '[]')) as string[],
+      url: r.url ? String(r.url) : undefined,
+      envKeys: JSON.parse(String(r.env_keys_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  public upsertMcpConnector(mcp: McpConnectorSpec): McpConnectorSpec {
+    const now = new Date().toISOString();
+    const createdAt = mcp.createdAt ?? now;
+    const updatedAt = mcp.updatedAt ?? now;
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO mcp_connectors
+          (id, name, description, transport, command, args_json, url, env_keys_json, enabled, built_in, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        mcp.id,
+        mcp.name,
+        mcp.description ?? '',
+        mcp.transport ?? 'stdio',
+        mcp.command ?? null,
+        JSON.stringify(mcp.args ?? []),
+        mcp.url ?? null,
+        JSON.stringify(mcp.envKeys ?? []),
+        mcp.enabled ? 1 : 0,
+        mcp.builtIn ? 1 : 0,
+        createdAt,
+        updatedAt,
+      );
+    return { ...mcp, createdAt, updatedAt };
+  }
+
+  public deleteMcpConnector(id: string): void {
+    this.db.prepare('DELETE FROM mcp_connectors WHERE id = ?').run(id);
   }
 }
