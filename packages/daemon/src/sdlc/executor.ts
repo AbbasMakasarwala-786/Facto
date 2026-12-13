@@ -597,6 +597,42 @@ export class RealTaskExecutor {
           ? `Review the Git Diff provided below strictly against the Task Contract, security best practices, and active memory rules. Reply directly in Markdown with concrete findings (severity: none/low/medium/high/critical) and an Approve or Request Changes recommendation — do NOT run shell commands or modify files.${diffContext}`
           : `Implement "${task.title}" cleanly inside this git worktree (${wt.worktreePath}), respecting allowed_paths [${task.allowedPaths.join(', ')}]. Write the real code and automated tests, run the verification tests via shell commands, and report exact pass/fail results.`);
 
+    const formatSkillsAndMcps = (skillIds?: string[], mcpIds?: string[]): string => {
+      const blocks: string[] = [];
+      if (skillIds && skillIds.length > 0) {
+        const allSkills = this.store.listSkills(true);
+        const matched = skillIds
+          .map((id) => allSkills.find((s) => s.id === id))
+          .filter((s): s is NonNullable<typeof s> => Boolean(s));
+        if (matched.length > 0) {
+          blocks.push(
+            '## Attached Skills\n' +
+              matched
+                .map((s) => `- **${s.name}** (\`${s.id}\`): ${s.instructions || s.description}`)
+                .join('\n'),
+          );
+        }
+      }
+      if (mcpIds && mcpIds.length > 0) {
+        const allMcps = this.store.listMcpConnectors(true);
+        const matched = mcpIds
+          .map((id) => allMcps.find((m) => m.id === id))
+          .filter((m): m is NonNullable<typeof m> => Boolean(m));
+        if (matched.length > 0) {
+          blocks.push(
+            '## Enabled MCP Connectors\n' +
+              matched
+                .map((m) => {
+                  const target = m.transport === 'http' ? m.url || '' : [m.command, ...(m.args ?? [])].filter(Boolean).join(' ');
+                  return `- **${m.name}** (\`${m.id}\`, ${m.transport}${target ? ` · \`${target}\`` : ''}): ${m.description}`;
+                })
+                .join('\n'),
+          );
+        }
+      }
+      return blocks.length > 0 ? `\n\n${blocks.join('\n\n')}` : '';
+    };
+
     // Parallel Sub-Agent Review Lanes (fresh-context reviewers running side-by-side)
     const enabledSubagents = (stage.subagents ?? []).filter((s) => s.enabled);
     if (
@@ -605,17 +641,22 @@ export class RealTaskExecutor {
       enabledSubagents.length > 0 &&
       !effectiveSteer
     ) {
-      const lanes = enabledSubagents.slice(0, 2);
+      const lanes = enabledSubagents.slice(0, 4);
       const laneErrors: string[] = [];
       await Promise.all(
         lanes.map(async (sub) => {
-          const laneBench: AgentBenchEntry = sub.modelOverride
-            ? { ...benchEntry, model: sub.modelOverride }
+          const requestedSubModel = sub.model || (sub as { modelOverride?: string }).modelOverride;
+          const laneBench: AgentBenchEntry = requestedSubModel
+            ? { ...benchEntry, model: requestedSubModel }
             : benchEntry;
           const laneDriver = createDriverForBenchEntry(laneBench, this.supervisor, this.store);
           const laneAttempt = makeId(`lane-${sub.id.slice(0, 6)}`);
+          const subSkillMcpCtx = formatSkillsAndMcps(
+            sub.skillIds?.length ? sub.skillIds : stage.skillIds,
+            sub.mcpConnectorIds?.length ? sub.mcpConnectorIds : stage.mcpConnectorIds,
+          );
           const lanePacked = packKvCachePrompt({
-            roleSystemPrompt: `You are the "${sub.name}" specialist reviewer.\n${sub.instructions}`,
+            roleSystemPrompt: `You are the "${sub.name}" specialist reviewer.\n${sub.instructions}${subSkillMcpCtx}`,
             staticTools: [{ name: 'repo_map', description: 'Inspect repository symbol map' }],
             repoMapRendered: repoMap.rendered,
             baseCommit,
@@ -714,8 +755,9 @@ export class RealTaskExecutor {
       return;
     }
 
+    const stageSkillMcpCtx = formatSkillsAndMcps(stage.skillIds, stage.mcpConnectorIds);
     const packed = packKvCachePrompt({
-      roleSystemPrompt: stage.instructions || `You are executing SDLC stage "${stage.name}".`,
+      roleSystemPrompt: `${stage.instructions || `You are executing SDLC stage "${stage.name}".`}${stageSkillMcpCtx}`,
       staticTools: [
         { name: 'repo_map', description: 'Inspect repository symbol map' },
         { name: 'memory_query', description: 'Search project memory rules' },
