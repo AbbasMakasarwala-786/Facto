@@ -3,7 +3,9 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  McpConnectorSpecSchema,
   MemoryCardSchema,
+  SkillSpecSchema,
   WorkflowConfigSchema,
   validateWorkflowGraph,
   type WorkflowConfig,
@@ -18,7 +20,7 @@ import {
 import { makeId } from '../drivers/types.ts';
 import { PmRouter } from '../pm/pm-router.ts';
 import { ProcessSupervisor } from '../process/supervisor.ts';
-import { SdlcEngine, createDefaultPipelineConfig } from '../sdlc/engine.ts';
+import { SdlcEngine, createDefaultPipelineConfig, type BuiltinPipelinePreset } from '../sdlc/engine.ts';
 import { RealPmAgentService, RealTaskExecutor, inspectGitRepoInfo } from '../sdlc/executor.ts';
 import { CliUsageMonitor } from '../usage/quota-monitor.ts';
 import { QuotaResumeScheduler } from '../usage/resume-scheduler.ts';
@@ -112,6 +114,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const webRoot = opts.webRoot ?? path.resolve(__dirname, '../../../web');
 
   const store = new FactoryStore(dbPath);
+  store.ensureBuiltinCatalogs();
   const supervisor = new ProcessSupervisor(store);
   await supervisor.reconcileOrphansOnBoot();
 
@@ -248,6 +251,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       projects,
       tasks: buildEnrichedTasks(),
       pipelines,
+      skills: store.listSkills(),
+      mcpConnectors: store.listMcpConnectors(),
       memories: store.listMemoryCards(),
       detectedClis,
       cliUsage: usageMonitor.getUsageSummary(detectedClis),
@@ -642,7 +647,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               body.config,
               String(body.changeSummary ?? 'Updated stage configuration'),
             );
-            if (!resSave.ok) return sendJson(res, 400, { ok: false, errors: resSave.errors });
+            if (!resSave.ok) {
+              const summary = (resSave.errors ?? []).map((e) => `[${e.code}] ${e.message}`).join('; ');
+              return sendJson(res, 400, { ok: false, error: summary || 'Workflow graph validation failed', errors: resSave.errors });
+            }
             broadcast('pipeline.updated', { projectId, versionNum: resSave.versionNum });
             sendJson(res, 200, resSave);
             return;
@@ -656,7 +664,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           if (method === 'POST' && sub === '/preset') {
             const body = await readJsonBody(req);
-            const preset = (body.preset as 'solo' | 'production' | 'strict') ?? 'production';
+            const rawPreset = String(body.preset ?? 'production');
+            const preset: BuiltinPipelinePreset =
+              rawPreset === 'solo' || rawPreset === 'strict' || rawPreset === 'zazen_factory'
+                ? rawPreset
+                : 'production';
             const cfg = createDefaultPipelineConfig(preset);
             const saved = store.savePipelineVersion({
               id: makeId('pv'),
@@ -666,6 +678,139 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             broadcast('pipeline.updated', { projectId, versionNum: saved.versionNum });
             sendJson(res, 200, { ok: true, versionNum: saved.versionNum, config: cfg });
+            return;
+          }
+        }
+
+        // Skills Registry CRUD
+        if (pathname === '/api/skills' && method === 'GET') {
+          sendJson(res, 200, { skills: store.listSkills() });
+          return;
+        }
+        if (pathname === '/api/skills' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const name = String(body.name ?? '').trim();
+          if (!name) return sendJson(res, 400, { error: 'Skill name is required' });
+          const rawId =
+            typeof body.id === 'string' && body.id.trim()
+              ? body.id.trim()
+              : name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || makeId('skill');
+          const tags = Array.isArray(body.tags)
+            ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+            : typeof body.tags === 'string'
+              ? body.tags.split(',').map((t) => t.trim()).filter(Boolean)
+              : [];
+          const parsed = SkillSpecSchema.parse({
+            id: rawId,
+            name,
+            description: String(body.description ?? '').trim(),
+            instructions: String(body.instructions ?? '').trim(),
+            sourcePath: typeof body.sourcePath === 'string' && body.sourcePath.trim() ? body.sourcePath.trim() : undefined,
+            tags,
+            enabled: body.enabled !== false,
+            builtIn: false,
+          });
+          const saved = store.upsertSkill(parsed);
+          broadcast('state.changed', { reason: 'skill.upserted', id: saved.id });
+          sendJson(res, 201, { skill: saved });
+          return;
+        }
+        const skillMatch = pathname.match(/^\/api\/skills\/([^/]+)$/);
+        if (skillMatch) {
+          const skillId = decodeURIComponent(skillMatch[1]!);
+          if (method === 'PATCH') {
+            const existing = store.getSkill(skillId);
+            if (!existing) return sendJson(res, 404, { error: 'Skill not found' });
+            const body = await readJsonBody(req);
+            const updated = SkillSpecSchema.parse({
+              ...existing,
+              name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name,
+              description: typeof body.description === 'string' ? body.description.trim() : existing.description,
+              instructions: typeof body.instructions === 'string' ? body.instructions.trim() : existing.instructions,
+              sourcePath: typeof body.sourcePath === 'string' ? body.sourcePath.trim() || undefined : existing.sourcePath,
+              enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+              updatedAt: new Date().toISOString(),
+            });
+            const saved = store.upsertSkill(updated);
+            broadcast('state.changed', { reason: 'skill.updated', id: saved.id });
+            sendJson(res, 200, { skill: saved });
+            return;
+          }
+          if (method === 'DELETE') {
+            store.deleteSkill(skillId);
+            broadcast('state.changed', { reason: 'skill.deleted', id: skillId });
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+        }
+
+        // MCP Connectors Registry CRUD
+        if (pathname === '/api/mcp-connectors' && method === 'GET') {
+          sendJson(res, 200, { mcpConnectors: store.listMcpConnectors() });
+          return;
+        }
+        if (pathname === '/api/mcp-connectors' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const name = String(body.name ?? '').trim();
+          if (!name) return sendJson(res, 400, { error: 'MCP connector name is required' });
+          const rawId =
+            typeof body.id === 'string' && body.id.trim()
+              ? body.id.trim()
+              : name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || makeId('mcp');
+          const transport = body.transport === 'http' ? 'http' : 'stdio';
+          const args = Array.isArray(body.args)
+            ? body.args.map((a) => String(a).trim()).filter(Boolean)
+            : typeof body.args === 'string'
+              ? body.args.trim().split(/\s+/).filter(Boolean)
+              : [];
+          const envKeys = Array.isArray(body.envKeys)
+            ? body.envKeys.map((k) => String(k).trim()).filter(Boolean)
+            : typeof body.envKeys === 'string'
+              ? body.envKeys.split(',').map((k) => k.trim()).filter(Boolean)
+              : [];
+          const parsed = McpConnectorSpecSchema.parse({
+            id: rawId,
+            name,
+            description: String(body.description ?? '').trim(),
+            transport,
+            command: typeof body.command === 'string' && body.command.trim() ? body.command.trim() : undefined,
+            args,
+            url: typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined,
+            envKeys,
+            enabled: body.enabled !== false,
+            builtIn: false,
+          });
+          const saved = store.upsertMcpConnector(parsed);
+          broadcast('state.changed', { reason: 'mcp.upserted', id: saved.id });
+          sendJson(res, 201, { mcpConnector: saved });
+          return;
+        }
+        const mcpMatch = pathname.match(/^\/api\/mcp-connectors\/([^/]+)$/);
+        if (mcpMatch) {
+          const mcpId = decodeURIComponent(mcpMatch[1]!);
+          if (method === 'PATCH') {
+            const existing = store.getMcpConnector(mcpId);
+            if (!existing) return sendJson(res, 404, { error: 'MCP connector not found' });
+            const body = await readJsonBody(req);
+            const updated = McpConnectorSpecSchema.parse({
+              ...existing,
+              name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name,
+              description: typeof body.description === 'string' ? body.description.trim() : existing.description,
+              transport: body.transport === 'http' ? 'http' : body.transport === 'stdio' ? 'stdio' : existing.transport,
+              command: typeof body.command === 'string' ? body.command.trim() || undefined : existing.command,
+              url: typeof body.url === 'string' ? body.url.trim() || undefined : existing.url,
+              enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+              updatedAt: new Date().toISOString(),
+            });
+            const saved = store.upsertMcpConnector(updated);
+            broadcast('state.changed', { reason: 'mcp.updated', id: saved.id });
+            sendJson(res, 200, { mcpConnector: saved });
+            return;
+          }
+          if (method === 'DELETE') {
+            store.deleteMcpConnector(mcpId);
+            broadcast('state.changed', { reason: 'mcp.deleted', id: mcpId });
+            sendJson(res, 200, { ok: true });
             return;
           }
         }
