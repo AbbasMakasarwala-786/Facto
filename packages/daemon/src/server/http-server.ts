@@ -83,7 +83,7 @@ function ensureRealWorkspaceInitialized(
     const name = path.basename(abs) || 'workspace';
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'workspace';
     store.upsertProject({ id: slug, slug, name, repoPath: abs });
-    sdlc.ensureDefaultPipeline(slug, 'production');
+    sdlc.ensureDefaultPipeline(slug, 'zazen_factory');
   }
 
   if (!store.getGlobalSettings()) {
@@ -367,7 +367,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const name = String(body.name ?? path.basename(resolved)).trim() || path.basename(resolved);
           const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || makeId('proj');
           store.upsertProject({ id: slug, slug, name, repoPath: resolved });
-          sdlc.ensureDefaultPipeline(slug, 'production');
+          sdlc.ensureDefaultPipeline(slug, 'zazen_factory');
           broadcast('state.changed', { reason: 'project.created', projectId: slug });
           sendJson(res, 201, { id: slug, slug, name, repoPath: resolved, git: gitInfo });
           return;
@@ -648,7 +648,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               String(body.changeSummary ?? 'Updated stage configuration'),
             );
             if (!resSave.ok) {
-              const summary = (resSave.errors ?? []).map((e) => `[${e.code}] ${e.message}`).join('; ');
+              const summary = (resSave.errors ?? []).join('; ');
               return sendJson(res, 400, { ok: false, error: summary || 'Workflow graph validation failed', errors: resSave.errors });
             }
             broadcast('pipeline.updated', { projectId, versionNum: resSave.versionNum });
@@ -664,11 +664,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           if (method === 'POST' && sub === '/preset') {
             const body = await readJsonBody(req);
-            const rawPreset = String(body.preset ?? 'production');
+            const rawPreset = String(body.preset ?? 'zazen_factory');
             const preset: BuiltinPipelinePreset =
-              rawPreset === 'solo' || rawPreset === 'strict' || rawPreset === 'zazen_factory'
+              rawPreset === 'solo' || rawPreset === 'strict' || rawPreset === 'production' || rawPreset === 'zazen_factory'
                 ? rawPreset
-                : 'production';
+                : 'zazen_factory';
             const cfg = createDefaultPipelineConfig(preset);
             const saved = store.savePipelineVersion({
               id: makeId('pv'),

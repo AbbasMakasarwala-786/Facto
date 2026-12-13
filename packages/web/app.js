@@ -1634,6 +1634,97 @@ function renderTaskSessionPage() {
    live Tarjan SCC Static Graph Compiler validation, and right Stage/Edge Inspector.
    ============================================================================ */
 
+let wfAutosaveTimer = null;
+let wfSaveInFlight = false;
+
+function sanitizeWorkflowConfigForSave(rawCfg) {
+  const cfg = structuredClone(rawCfg);
+  cfg.stages = (cfg.stages || []).map((s, i) => ({
+    ...s,
+    name: String(s.name || '').trim() || s.id,
+    order: i,
+    maxLoops: Math.min(5, Math.max(1, Math.round(Number(s.maxLoops) || 1))),
+    maxTokens: Math.max(1000, Math.round(Number(s.maxTokens) || 24000)),
+    maxUsd: Math.max(0.01, Number(s.maxUsd) || 1.0),
+    preGateCommands: (s.preGateCommands || [])
+      .map((c) => ({ name: String(c.name || '').trim(), command: String(c.command || '').trim() }))
+      .filter((c) => c.name && c.command),
+    subagents: (s.subagents || []).map((sub, idx) => ({
+      ...sub,
+      name: String(sub.name || '').trim() || `Specialist #${idx + 1}`,
+      instructions: String(sub.instructions || ''),
+      model: sub.model ? String(sub.model).trim() || undefined : undefined,
+      skillIds: Array.isArray(sub.skillIds) ? sub.skillIds : [],
+      mcpConnectorIds: Array.isArray(sub.mcpConnectorIds) ? sub.mcpConnectorIds : [],
+    })),
+  }));
+  return cfg;
+}
+
+function updateWorkflowStatusBadge(text) {
+  const badge = document.getElementById('wf-version-tag');
+  if (badge) badge.textContent = text;
+}
+
+async function saveWorkflowDraftNow({ silent = false } = {}) {
+  if (wfAutosaveTimer) {
+    clearTimeout(wfAutosaveTimer);
+    wfAutosaveTimer = null;
+  }
+  if (!ui.wfDraft || wfSaveInFlight) return false;
+
+  const draft = ui.wfDraft;
+  const projectId = draft.projectId;
+  const sanitized = sanitizeWorkflowConfigForSave(draft.config);
+  const errs = validateDraftGraph(sanitized);
+  if (errs.length > 0) {
+    if (!silent) toast(errs.map((e) => `[${e.code}] ${e.message}`).join('; '), 'warn');
+    return false;
+  }
+
+  wfSaveInFlight = true;
+  updateWorkflowStatusBadge(`v${draft.versionNum} · saving…`);
+  try {
+    const changeSummary = `Updated visual workflow (${sanitized.stages.length} stages, ${sanitized.edges.length} edges)`;
+    const res = await api(`/api/pipeline/${encodeURIComponent(projectId)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ config: sanitized, changeSummary }),
+    });
+    if (ui.data?.pipelines) {
+      ui.data.pipelines[projectId] = {
+        versionNum: res.versionNum,
+        canUndo: true,
+        changeSummary,
+        config: res.config || sanitized,
+      };
+    }
+    if (ui.wfDraft && ui.wfDraft.projectId === projectId) {
+      ui.wfDraft.versionNum = res.versionNum;
+      ui.wfDraft.dirty = false;
+    }
+    updateWorkflowStatusBadge(`v${res.versionNum} · saved`);
+    if (!silent) toast(`Saved workflow v${res.versionNum}`);
+    return true;
+  } catch (err) {
+    updateWorkflowStatusBadge(`v${draft.versionNum} · save failed`);
+    toast(`Save failed: ${err.message}`, 'warn');
+    return false;
+  } finally {
+    wfSaveInFlight = false;
+  }
+}
+
+function markWorkflowDirty() {
+  if (!ui.wfDraft) return;
+  ui.wfDraft.dirty = true;
+  updateWorkflowStatusBadge(`v${ui.wfDraft.versionNum} · unsaved`);
+  if (wfAutosaveTimer) clearTimeout(wfAutosaveTimer);
+  wfAutosaveTimer = setTimeout(() => {
+    wfAutosaveTimer = null;
+    void saveWorkflowDraftNow({ silent: true });
+  }, 700);
+}
+
 function ensureWorkflowDraft(projectId, initialStageId) {
   const pipeEntry = ui.data.pipelines[projectId];
   if (!pipeEntry?.config) return null;
@@ -2038,13 +2129,7 @@ function mountActiveWorkflowCanvas() {
       render();
     },
     onDirty() {
-      if (ui.wfDraft) {
-        ui.wfDraft.dirty = true;
-        const badge = document.getElementById('wf-version-tag');
-        if (badge && !badge.textContent.includes('unsaved')) {
-          badge.textContent = `v${ui.wfDraft.versionNum} · unsaved`;
-        }
-      }
+      markWorkflowDirty();
     },
     onConnectEdge(fromStageId, toStageId, condition) {
       if (!ui.wfDraft) return;
@@ -2079,7 +2164,7 @@ function mountActiveWorkflowCanvas() {
           });
         }
       }
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       ui.wfCanvas.selectedEdgeId = newId;
       ui.wfCanvas.selectedStageId = null;
       ui.wfCanvas.inspectorOpen = true;
@@ -2735,7 +2820,7 @@ document.addEventListener('click', (e) => {
     }
     if (act === 'auto-layout') {
       computeAutoLayout(cfg);
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
@@ -2746,14 +2831,14 @@ document.addEventListener('click', (e) => {
     }
     if (act === 'set-entry' && ui.wfCanvas.selectedStageId) {
       cfg.entryStageId = ui.wfCanvas.selectedStageId;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
     if (act === 'delete-edge' && ui.wfCanvas.selectedEdgeId) {
       cfg.edges = cfg.edges.filter((e) => e.id !== ui.wfCanvas.selectedEdgeId);
       ui.wfCanvas.selectedEdgeId = null;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
@@ -2763,7 +2848,7 @@ document.addEventListener('click', (e) => {
       cfg.edges = cfg.edges.filter((e) => e.fromStageId !== delId && e.toStageId !== delId);
       if (cfg.entryStageId === delId) cfg.entryStageId = cfg.stages[0].id;
       ui.wfCanvas.selectedStageId = cfg.stages[0]?.id || null;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
@@ -2813,7 +2898,7 @@ document.addEventListener('click', (e) => {
         condition: 'on_pass',
         priority: 0,
       });
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       ui.wfCanvas.selectedStageId = id;
       ui.wfCanvas.selectedEdgeId = null;
       ui.wfCanvas.inspectorOpen = true;
@@ -2821,24 +2906,14 @@ document.addEventListener('click', (e) => {
       return;
     }
     if (act === 'save-workflow') {
-      const projectId = ui.wfDraft.projectId;
-      cfg.stages.forEach((s, i) => { s.order = i; });
-      void api(`/api/pipeline/${encodeURIComponent(projectId)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ config: cfg, changeSummary: `Updated visual workflow (${cfg.stages.length} stages, ${cfg.edges.length} edges)` }),
-      })
-        .then((res) => {
-          ui.wfDraft = null;
-          toast(`Saved visual workflow snapshot v${res.versionNum}`);
-          return loadBootstrap();
-        })
-        .catch((err) => toast(err.message, 'warn'));
+      void saveWorkflowDraftNow({ silent: false });
       return;
     }
   }
 
   const openSettingsTab = t.closest('[data-open-settings-tab]');
   if (openSettingsTab) {
+    if (ui.wfDraft?.dirty) void saveWorkflowDraftNow({ silent: true });
     ui.page = { kind: 'settings' };
     ui.settingsTab = openSettingsTab.dataset.openSettingsTab;
     render();
@@ -2860,7 +2935,7 @@ document.addEventListener('click', (e) => {
       if (tpl.entryGate) stDraft.entryGate = { ...tpl.entryGate };
       if (tpl.exitGate) stDraft.exitGate = { ...tpl.exitGate };
       if (tpl.subagents) stDraft.subagents = structuredClone(tpl.subagents);
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       toast(`Applied "${tpl.name}" stage template`);
       render();
     }
@@ -2874,7 +2949,7 @@ document.addEventListener('click', (e) => {
     if (sub && skId) {
       const list = sub.skillIds || [];
       sub.skillIds = list.includes(skId) ? list.filter((x) => x !== skId) : [...list, skId];
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
     return;
@@ -2887,7 +2962,7 @@ document.addEventListener('click', (e) => {
     if (sub && mcpId) {
       const list = sub.mcpConnectorIds || [];
       sub.mcpConnectorIds = list.includes(mcpId) ? list.filter((x) => x !== mcpId) : [...list, mcpId];
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
     return;
@@ -2898,7 +2973,7 @@ document.addEventListener('click', (e) => {
     const sk = toggleSkill.dataset.toggleSkill;
     const list = stDraft.skillIds || [];
     stDraft.skillIds = list.includes(sk) ? list.filter((x) => x !== sk) : [...list, sk];
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -2908,7 +2983,7 @@ document.addEventListener('click', (e) => {
     const m = toggleMcp.dataset.toggleMcp;
     const list = stDraft.mcpConnectorIds || [];
     stDraft.mcpConnectorIds = list.includes(m) ? list.filter((x) => x !== m) : [...list, m];
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -2919,7 +2994,7 @@ document.addEventListener('click', (e) => {
     if (idx > 0) {
       const arr = stDraft.agentBench;
       [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
     return;
@@ -2928,7 +3003,7 @@ document.addEventListener('click', (e) => {
   const subRemove = t.closest('[data-sub-remove]');
   if (subRemove && stDraft) {
     stDraft.subagents.splice(Number(subRemove.dataset.subRemove), 1);
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -2936,7 +3011,7 @@ document.addEventListener('click', (e) => {
   const cmdRemove = t.closest('[data-cmd-remove]');
   if (cmdRemove && stDraft) {
     stDraft.preGateCommands.splice(Number(cmdRemove.dataset.cmdRemove), 1);
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -3204,7 +3279,7 @@ document.addEventListener('click', (e) => {
   }
   if (action === 'add-pregate-cmd' && stDraft) {
     stDraft.preGateCommands = [...(stDraft.preGateCommands || []), { name: 'Test Suite', command: 'node --test' }];
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -3221,7 +3296,7 @@ document.addEventListener('click', (e) => {
       blocksMergeOnSeverity: 'high',
     });
     stDraft.executionMode = 'parallel_subagents';
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
     return;
   }
@@ -3544,13 +3619,13 @@ document.addEventListener('change', (e) => {
   if (selEdge) {
     if (el.id === 'wf-edge-condition') {
       selEdge.condition = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
     if (el.id === 'wf-edge-target') {
       selEdge.toStageId = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
       return;
     }
@@ -3559,35 +3634,35 @@ document.addEventListener('change', (e) => {
   if (!st) return;
   if (el.id === 'wf-stage-enabled') {
     st.enabled = el.checked;
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
   } else if (el.dataset.draftField === 'kind') {
     st.kind = el.value;
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
   } else if (el.dataset.draftField === 'exitGateMode') {
     st.exitGate = { mode: el.value };
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     render();
   } else if (el.dataset.benchModel !== undefined) {
     const idx = Number(el.dataset.benchModel);
     if (st.agentBench[idx]) {
       st.agentBench[idx].model = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
   } else if (el.dataset.subToggle !== undefined) {
     const idx = Number(el.dataset.subToggle);
     if (st.subagents[idx]) {
       st.subagents[idx].enabled = el.checked;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
   } else if (el.dataset.subModel !== undefined) {
     const idx = Number(el.dataset.subModel);
     if (st.subagents[idx]) {
       st.subagents[idx].model = el.value || undefined;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
   }
@@ -3610,37 +3685,37 @@ document.addEventListener('input', (e) => {
   if (!st) return;
   if (el.dataset.draftField === 'name' || el.dataset.draftField === 'instructions') {
     st[el.dataset.draftField] = el.value;
-    ui.wfDraft.dirty = true;
+    markWorkflowDirty();
     if (el.dataset.draftField === 'name') {
       const nodeTitle = document.querySelector(`[data-wf-node="${st.id}"] .wf-node-title`);
       if (nodeTitle) nodeTitle.textContent = el.value;
     }
   } else if (el.dataset.draftField === 'maxLoops' || el.dataset.draftField === 'maxTokens') {
-    st[el.dataset.draftField] = Number(el.value) || 1;
-    ui.wfDraft.dirty = true;
+    st[el.dataset.draftField] = Number(el.value) || (el.dataset.draftField === 'maxTokens' ? 24000 : 1);
+    markWorkflowDirty();
   } else if (el.dataset.subName !== undefined) {
     const idx = Number(el.dataset.subName);
     if (st.subagents[idx]) {
       st.subagents[idx].name = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
     }
   } else if (el.dataset.subPrompt !== undefined) {
     const idx = Number(el.dataset.subPrompt);
     if (st.subagents[idx]) {
       st.subagents[idx].instructions = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
     }
   } else if (el.dataset.cmdName !== undefined) {
     const idx = Number(el.dataset.cmdName);
     if (st.preGateCommands[idx]) {
       st.preGateCommands[idx].name = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
     }
   } else if (el.dataset.cmdVal !== undefined) {
     const idx = Number(el.dataset.cmdVal);
     if (st.preGateCommands[idx]) {
       st.preGateCommands[idx].command = el.value;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
     }
   }
 });
@@ -3662,7 +3737,7 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault();
       ui.wfDraft.config.edges = ui.wfDraft.config.edges.filter((ed) => ed.id !== ui.wfCanvas.selectedEdgeId);
       ui.wfCanvas.selectedEdgeId = null;
-      ui.wfDraft.dirty = true;
+      markWorkflowDirty();
       render();
     }
   }

@@ -40,7 +40,7 @@ export type BuiltinPipelinePreset = 'solo' | 'production' | 'strict' | 'zazen_fa
  * Generates clean, zero-YAML built-in SDLC pipeline presets validated by the Tarjan Static Graph Compiler.
  */
 export function createDefaultPipelineConfig(
-  preset: BuiltinPipelinePreset = 'production',
+  preset: BuiltinPipelinePreset = 'zazen_factory',
   benchOverride?: AgentBenchEntry[],
 ): WorkflowConfig {
   const detectedBench = buildDefaultBenchFromInstalledClis();
@@ -419,7 +419,7 @@ export class SdlcEngine {
     this.store = store;
   }
 
-  public ensureDefaultPipeline(projectId: string, preset: BuiltinPipelinePreset = 'production'): WorkflowConfig {
+  public ensureDefaultPipeline(projectId: string, preset: BuiltinPipelinePreset = 'zazen_factory'): WorkflowConfig {
     const existing = this.store.getActivePipelineVersion<WorkflowConfig>(projectId);
     if (existing) return existing.config;
 
