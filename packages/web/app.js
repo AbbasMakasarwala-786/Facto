@@ -13,19 +13,94 @@ import {
   validateDraftGraph,
 } from './workflow-canvas.js';
 
-const SKILL_CATALOG = [
-  'repo-map',
-  'memory-lookup',
-  'code-edit',
-  'unit-test',
-  'pre-gate',
-  'diff-audit',
-  'security-audit',
-  'playwright-uat',
-  'merge-queue',
-];
+const STAGE_ONBOARD_TEMPLATES = {
+  intake: {
+    name: 'Intake',
+    kind: 'plan',
+    instructions: 'Triage the incoming issue/request. Extract problem statement, constraints, acceptance criteria, and clarifying questions without editing code.',
+    skillIds: ['repo-map', 'memory-lookup'],
+    mcpConnectorIds: ['factory-mcp', 'github-mcp'],
+    preGateCommands: [],
+    exitGate: { mode: 'auto' },
+  },
+  spec: {
+    name: 'Spec',
+    kind: 'plan',
+    instructions: 'Produce a concise technical specification: exact files to touch (allowed_paths), architecture invariants, edge cases, and automated test plan.',
+    skillIds: ['repo-map', 'memory-lookup'],
+    mcpConnectorIds: ['factory-mcp'],
+    preGateCommands: [],
+    exitGate: { mode: 'always_human' },
+  },
+  build: {
+    name: 'Build',
+    kind: 'build',
+    instructions: 'Implement the approved spec cleanly inside the isolated git worktree strictly within allowed_paths. Add focused automated tests and verify they pass.',
+    skillIds: ['repo-map', 'code-edit', 'unit-test'],
+    mcpConnectorIds: ['factory-mcp'],
+    preGateCommands: [],
+    exitGate: { mode: 'auto' },
+  },
+  gate: {
+    name: 'Gate',
+    kind: 'custom',
+    instructions: 'Run 0-token deterministic quality checks (lint, typecheck, unit tests, path scope audit) before spending reviewer tokens.',
+    skillIds: ['pre-gate'],
+    mcpConnectorIds: [],
+    preGateCommands: [{ name: 'Unit Tests', command: 'npm test' }],
+    exitGate: { mode: 'auto' },
+  },
+  review: {
+    name: 'Review',
+    kind: 'review',
+    executionMode: 'parallel_subagents',
+    instructions: 'Fan out specialist sub-agents over the verified diff. Bounce back to Build on blocking findings.',
+    skillIds: ['diff-audit', 'security-audit', 'playwright-uat'],
+    mcpConnectorIds: ['factory-mcp', 'playwright-mcp'],
+    preGateCommands: [],
+    exitGate: { mode: 'auto' },
+    subagents: [
+      {
+        id: 'rev-quality',
+        name: 'Code Quality Reviewer',
+        enabled: true,
+        instructions: 'Audit diff for readability, edge cases, maintainability, and adherence to the Spec.',
+        contextScope: 'diff_and_contract',
+        skillIds: ['diff-audit'],
+        mcpConnectorIds: ['factory-mcp'],
+        blocksMergeOnSeverity: 'high',
+      },
+      {
+        id: 'rev-security',
+        name: 'Security Reviewer',
+        enabled: true,
+        instructions: 'Check auth, secret hygiene, injection vectors, and untrusted input boundaries.',
+        contextScope: 'diff_only',
+        skillIds: ['security-audit'],
+        mcpConnectorIds: ['factory-mcp'],
+        blocksMergeOnSeverity: 'high',
+      },
+    ],
+  },
+  approve: {
+    name: 'Approve',
+    kind: 'deploy',
+    instructions: 'Final human approval gate. Verify checks and land cleanly onto main via Serialized Rebase-and-Verify Merge Queue.',
+    skillIds: ['merge-queue'],
+    mcpConnectorIds: ['github-mcp'],
+    preGateCommands: [],
+    entryGate: { mode: 'always_human' },
+    exitGate: { mode: 'auto' },
+  },
+};
 
-const MCP_CATALOG = ['factory-mcp', 'playwright-mcp', 'github-mcp', 'grafana-mcp', 'sentry-mcp'];
+function getSkillCatalog() {
+  return ui.data?.skills || [];
+}
+
+function getMcpCatalog() {
+  return ui.data?.mcpConnectors || [];
+}
 
 const SVG_GEAR = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke-linecap="round"/></svg>`;
 const SVG_BACK = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3.5L5.5 8 10 12.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -1657,6 +1732,15 @@ function renderWorkflowStudioPage() {
             }
           </div>
         </div>
+        <div class="row wrap" style="gap:4px;">
+          <span class="subtle" style="font-size:11px;margin-right:2px;">Quick setup:</span>
+          ${['intake', 'spec', 'build', 'gate', 'review', 'approve']
+            .map(
+              (tpl) =>
+                `<button class="chip-toggle" style="height:21px;font-size:10.5px;padding:0 7px;" data-stage-template="${tpl}" type="button">${esc(STAGE_ONBOARD_TEMPLATES[tpl].name)}</button>`,
+            )
+            .join('')}
+        </div>
         <div class="field-2">
           <label class="field">
             <span>Stage Name</span>
@@ -1740,24 +1824,54 @@ function renderWorkflowStudioPage() {
 
       <section class="settings-section">
         <div class="row-between">
-          <h2>Parallel Sub-Agents</h2>
-          <button class="btn" style="height:24px;font-size:11.5px;" data-action="add-subagent" type="button">+ Specialist</button>
+          <h2>Spawnable Sub-Agents (${(selStage.subagents || []).length})</h2>
+          <button class="btn" style="height:24px;font-size:11.5px;" data-action="add-subagent" type="button">+ Sub-Agent</button>
         </div>
         ${
           (selStage.subagents || []).length === 0
-            ? '<div class="muted" style="font-size:11.5px;">Single-agent stage.</div>'
+            ? '<div class="muted" style="font-size:11.5px;">Single-agent stage. Add sub-agents to fan out parallel specialists with their own model, skills, and MCPs.</div>'
             : (selStage.subagents || [])
                 .map(
                   (sub, idx) => `
-              <div class="flat-table-row" style="flex-direction:column;align-items:stretch;gap:5px;">
-                <div class="row-between">
-                  <label class="row" style="cursor:pointer;">
-                    <input type="checkbox" data-sub-toggle="${idx}" ${sub.enabled ? 'checked' : ''} />
-                    <strong style="font-size:12px;">${esc(sub.name)}</strong>
-                  </label>
+              <div class="flat-table-row" style="flex-direction:column;align-items:stretch;gap:6px;padding:8px 0;">
+                <div class="row-between" style="gap:6px;">
+                  <div class="row" style="flex:1;min-width:0;">
+                    <input type="checkbox" data-sub-toggle="${idx}" ${sub.enabled ? 'checked' : ''} title="Enable sub-agent" />
+                    <input type="text" data-sub-name="${idx}" value="${esc(sub.name)}" style="height:24px;font-size:12px;font-weight:600;" placeholder="Sub-agent role name" />
+                  </div>
                   <button class="btn danger" style="height:22px;font-size:11px;" data-sub-remove="${idx}" type="button">Remove</button>
                 </div>
-                <input type="text" data-sub-prompt="${idx}" value="${esc(sub.instructions)}" />
+                <div class="row" style="gap:6px;">
+                  <span class="subtle font-mono" style="font-size:10.5px;white-space:nowrap;">Model</span>
+                  <select data-sub-model="${idx}" style="height:24px;font-size:11.5px;flex:1;">
+                    <option value="">Inherit stage model</option>
+                    ${models
+                      .map(
+                        (m) =>
+                          `<option value="${esc(m.id)}" ${m.id === sub.model ? 'selected' : ''}>${esc(m.label)}</option>`,
+                      )
+                      .join('')}
+                  </select>
+                </div>
+                <input type="text" data-sub-prompt="${idx}" value="${esc(sub.instructions)}" placeholder="Sub-agent system prompt / focus..." />
+                <div class="row wrap" style="gap:4px;">
+                  ${getSkillCatalog()
+                    .filter((sk) => sk.enabled)
+                    .map((sk) => {
+                      const on = (sub.skillIds || []).includes(sk.id);
+                      return `<button class="chip-toggle ${on ? 'is-on' : ''}" style="height:20px;font-size:10.5px;padding:0 6px;" data-sub-skill="${idx}:${esc(sk.id)}" type="button" title="${esc(sk.description || sk.name)}">${esc(sk.id)}</button>`;
+                    })
+                    .join('')}
+                </div>
+                <div class="row wrap" style="gap:4px;">
+                  ${getMcpCatalog()
+                    .filter((m) => m.enabled)
+                    .map((m) => {
+                      const on = (sub.mcpConnectorIds || []).includes(m.id);
+                      return `<button class="chip-toggle ${on ? 'is-on' : ''}" style="height:20px;font-size:10.5px;padding:0 6px;" data-sub-mcp="${idx}:${esc(m.id)}" type="button" title="${esc(m.description || m.name)}">${esc(m.id)}</button>`;
+                    })
+                    .join('')}
+                </div>
               </div>
             `,
                 )
@@ -1766,20 +1880,34 @@ function renderWorkflowStudioPage() {
       </section>
 
       <section class="settings-section">
-        <h2>Skills, MCPs &amp; Circuit Breakers</h2>
-        <div class="row wrap">
-          ${SKILL_CATALOG.map((sk) => {
-            const on = (selStage.skillIds || []).includes(sk);
-            return `<button class="chip-toggle ${on ? 'is-on' : ''}" data-toggle-skill="${esc(sk)}" type="button">${esc(sk)}</button>`;
-          }).join('')}
+        <div class="row-between">
+          <h2>Skills &amp; MCP Connectors</h2>
+          <div class="row" style="gap:4px;">
+            <button class="btn ghost" style="height:22px;font-size:11px;" data-open-settings-tab="skills" type="button">+ Skills</button>
+            <button class="btn ghost" style="height:22px;font-size:11px;" data-open-settings-tab="mcps" type="button">+ MCPs</button>
+          </div>
         </div>
+        <div class="subtle" style="font-size:10.5px;">Skills attached to this stage</div>
         <div class="row wrap">
-          ${MCP_CATALOG.map((m) => {
-            const on = (selStage.mcpConnectorIds || []).includes(m);
-            return `<button class="chip-toggle ${on ? 'is-on' : ''}" data-toggle-mcp="${esc(m)}" type="button">${esc(m)}</button>`;
-          }).join('')}
+          ${getSkillCatalog()
+            .filter((sk) => sk.enabled || (selStage.skillIds || []).includes(sk.id))
+            .map((sk) => {
+              const on = (selStage.skillIds || []).includes(sk.id);
+              return `<button class="chip-toggle ${on ? 'is-on' : ''}" data-toggle-skill="${esc(sk.id)}" type="button" title="${esc(sk.description || sk.instructions || sk.name)}">${esc(sk.name)}</button>`;
+            })
+            .join('')}
         </div>
-        <div class="field-2">
+        <div class="subtle" style="font-size:10.5px;margin-top:4px;">MCP Connectors attached to this stage</div>
+        <div class="row wrap">
+          ${getMcpCatalog()
+            .filter((m) => m.enabled || (selStage.mcpConnectorIds || []).includes(m.id))
+            .map((m) => {
+              const on = (selStage.mcpConnectorIds || []).includes(m.id);
+              return `<button class="chip-toggle ${on ? 'is-on' : ''}" data-toggle-mcp="${esc(m.id)}" type="button" title="${esc(m.description || m.name)}">${esc(m.name)}</button>`;
+            })
+            .join('')}
+        </div>
+        <div class="field-2" style="margin-top:6px;">
           <label class="field">
             <span>Max Loops (1–5)</span>
             <input type="number" min="1" max="5" data-draft-field="maxLoops" value="${selStage.maxLoops}" />
@@ -1843,15 +1971,16 @@ function renderWorkflowStudioPage() {
           <select id="wf-project-select" class="composer-select font-mono" title="Select project workflow">
             ${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === projectId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
           </select>
-          <span class="tag font-mono">v${pipeEntry.versionNum}${draft.dirty ? ' · unsaved' : ''}</span>
+          <span class="tag font-mono" id="wf-version-tag">v${pipeEntry.versionNum}${draft.dirty ? ' · unsaved' : ''}</span>
           <span class="tag ${isValid ? 'ok' : 'err'} font-mono">${isValid ? '✓ Graph Valid' : `${validationErrors.length} Graph Issue${validationErrors.length === 1 ? '' : 's'}`}</span>
         </div>
 
         <div class="row wrap">
           <select id="wf-preset-select" class="composer-select" title="Load pipeline preset">
             <option value="">Presets…</option>
+            <option value="zazen_factory">Software Factory (6-Stage)</option>
+            <option value="production">Production Team (4-Stage)</option>
             <option value="solo">Solo Fast Track</option>
-            <option value="production">Production Team</option>
             <option value="strict">Strict High-Trust</option>
           </select>
           <button class="btn" data-wf-action="add-stage" type="button">+ Add Stage</button>
@@ -1909,7 +2038,13 @@ function mountActiveWorkflowCanvas() {
       render();
     },
     onDirty() {
-      if (ui.wfDraft) ui.wfDraft.dirty = true;
+      if (ui.wfDraft) {
+        ui.wfDraft.dirty = true;
+        const badge = document.getElementById('wf-version-tag');
+        if (badge && !badge.textContent.includes('unsaved')) {
+          badge.textContent = `v${ui.wfDraft.versionNum} · unsaved`;
+        }
+      }
     },
     onConnectEdge(fromStageId, toStageId, condition) {
       if (!ui.wfDraft) return;
@@ -2202,6 +2337,134 @@ function renderSettingsPage() {
         }
       </section>
     `;
+  } else if (ui.settingsTab === 'skills') {
+    const skills = getSkillCatalog();
+    contentHtml = `
+      <section class="settings-section">
+        <h2>Add Custom Skill</h2>
+        <form id="add-skill-form" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="field-2">
+            <label class="field">
+              <span>Skill Name</span>
+              <input type="text" name="name" required placeholder="e.g., Strict TypeScript Audit" />
+            </label>
+            <label class="field">
+              <span>Optional File / SKILL.md Path</span>
+              <input type="text" name="sourcePath" class="font-mono" placeholder="/path/to/SKILL.md (optional)" />
+            </label>
+          </div>
+          <label class="field">
+            <span>Short Description</span>
+            <input type="text" name="description" placeholder="What this skill teaches an agent stage or sub-agent..." />
+          </label>
+          <label class="field">
+            <span>Skill Instructions (Injected into Agent Prompt)</span>
+            <textarea name="instructions" rows="3" required placeholder="Clear, concrete instructions injected whenever this skill is attached to a workflow stage or sub-agent..."></textarea>
+          </label>
+          <div class="row-between">
+            <input type="text" name="tags" style="max-width:260px;" placeholder="Tags (comma-separated: build, review, ui)" />
+            <button class="btn primary" type="submit">Add Skill</button>
+          </div>
+        </form>
+      </section>
+      <section class="settings-section">
+        <h2>Registered Skills (${skills.length})</h2>
+        ${skills
+          .map(
+            (sk) => `
+          <div class="flat-table-row">
+            <div style="flex:1;min-width:220px;">
+              <div class="row wrap" style="margin-bottom:3px;">
+                <strong>${esc(sk.name)}</strong>
+                <span class="tag font-mono">${esc(sk.id)}</span>
+                ${sk.builtIn ? '<span class="tag">built-in</span>' : '<span class="tag accent">custom</span>'}
+                ${(sk.tags || []).map((tg) => `<span class="tag font-mono">${esc(tg)}</span>`).join('')}
+              </div>
+              <div class="subtle" style="font-size:11.5px;">${esc(sk.description || sk.instructions)}</div>
+              ${sk.sourcePath ? `<div class="font-mono subtle" style="font-size:10.5px;margin-top:2px;">${esc(sk.sourcePath)}</div>` : ''}
+            </div>
+            <div class="row">
+              <button class="chip-toggle ${sk.enabled ? 'is-on' : ''}" data-skill-toggle="${esc(sk.id)}" data-enabled="${sk.enabled ? '1' : '0'}" type="button">${sk.enabled ? 'Enabled' : 'Disabled'}</button>
+              ${!sk.builtIn ? `<button class="btn danger" data-skill-del="${esc(sk.id)}" type="button">Delete</button>` : ''}
+            </div>
+          </div>
+        `,
+          )
+          .join('')}
+      </section>
+    `;
+  } else if (ui.settingsTab === 'mcps') {
+    const mcps = getMcpCatalog();
+    contentHtml = `
+      <section class="settings-section">
+        <h2>Add MCP Connector</h2>
+        <form id="add-mcp-form" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="field-2">
+            <label class="field">
+              <span>Connector Name</span>
+              <input type="text" name="name" required placeholder="e.g., Linear MCP or Postgres MCP" />
+            </label>
+            <label class="field">
+              <span>Transport</span>
+              <select name="transport">
+                <option value="stdio">stdio (local command)</option>
+                <option value="http">http (remote MCP URL)</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-2">
+            <label class="field">
+              <span>Command (stdio)</span>
+              <input type="text" name="command" class="font-mono" placeholder="npx" />
+            </label>
+            <label class="field">
+              <span>Args (space-separated)</span>
+              <input type="text" name="args" class="font-mono" placeholder="-y @modelcontextprotocol/server-github" />
+            </label>
+          </div>
+          <div class="field-2">
+            <label class="field">
+              <span>Endpoint URL (http)</span>
+              <input type="text" name="url" class="font-mono" placeholder="https://mcp.example.com/mcp" />
+            </label>
+            <label class="field">
+              <span>Required Env Var Names</span>
+              <input type="text" name="envKeys" class="font-mono" placeholder="LINEAR_API_KEY, GITHUB_TOKEN" />
+            </label>
+          </div>
+          <div class="row">
+            <input type="text" name="description" placeholder="Short description of tools provided by this MCP server..." />
+            <button class="btn primary" type="submit">Add Connector</button>
+          </div>
+        </form>
+      </section>
+      <section class="settings-section">
+        <h2>Registered MCP Connectors (${mcps.length})</h2>
+        ${mcps
+          .map((m) => {
+            const target = m.transport === 'http' ? m.url || '' : [m.command, ...(m.args || [])].filter(Boolean).join(' ');
+            return `
+          <div class="flat-table-row">
+            <div style="flex:1;min-width:220px;">
+              <div class="row wrap" style="margin-bottom:3px;">
+                <strong>${esc(m.name)}</strong>
+                <span class="tag font-mono">${esc(m.id)}</span>
+                <span class="tag font-mono">${esc(m.transport)}</span>
+                ${m.builtIn ? '<span class="tag">built-in</span>' : '<span class="tag accent">custom</span>'}
+              </div>
+              <div class="subtle" style="font-size:11.5px;">${esc(m.description)}</div>
+              ${target ? `<div class="font-mono subtle" style="font-size:10.5px;margin-top:2px;">${esc(target)}</div>` : ''}
+            </div>
+            <div class="row">
+              <button class="chip-toggle ${m.enabled ? 'is-on' : ''}" data-mcp-toggle="${esc(m.id)}" data-enabled="${m.enabled ? '1' : '0'}" type="button">${m.enabled ? 'Enabled' : 'Disabled'}</button>
+              ${!m.builtIn ? `<button class="btn danger" data-mcp-del="${esc(m.id)}" type="button">Delete</button>` : ''}
+            </div>
+          </div>
+        `;
+          })
+          .join('')}
+      </section>
+    `;
   } else {
     contentHtml = `
       <section class="settings-section">
@@ -2214,8 +2477,9 @@ function renderSettingsPage() {
       <section class="settings-section">
         <h2>Pipeline Presets</h2>
         <div class="row wrap">
-          <button class="btn" data-apply-preset="solo" type="button">Solo Fast Track</button>
+          <button class="btn primary" data-apply-preset="zazen_factory" type="button">Software Factory (6-Stage)</button>
           <button class="btn" data-apply-preset="production" type="button">Production Team</button>
+          <button class="btn" data-apply-preset="solo" type="button">Solo Fast Track</button>
           <button class="btn" data-apply-preset="strict" type="button">Strict High-Trust</button>
         </div>
       </section>
@@ -2236,6 +2500,8 @@ function renderSettingsPage() {
         <nav class="settings-nav" aria-label="Global Settings">
           <button class="nav-item ${ui.settingsTab === 'repos' ? 'is-active' : ''}" data-settings-tab="repos" type="button"><span>Repositories</span><span class="font-mono subtle">${projects.length}</span></button>
           <button class="nav-item ${ui.settingsTab === 'clis' ? 'is-active' : ''}" data-settings-tab="clis" type="button"><span>CLIs &amp; Usage</span><span class="font-mono subtle">${models.length}</span></button>
+          <button class="nav-item ${ui.settingsTab === 'skills' ? 'is-active' : ''}" data-settings-tab="skills" type="button"><span>Skills</span><span class="font-mono subtle">${getSkillCatalog().length}</span></button>
+          <button class="nav-item ${ui.settingsTab === 'mcps' ? 'is-active' : ''}" data-settings-tab="mcps" type="button"><span>MCP Connectors</span><span class="font-mono subtle">${getMcpCatalog().length}</span></button>
           <button class="nav-item ${ui.settingsTab === 'memory' ? 'is-active' : ''}" data-settings-tab="memory" type="button"><span>Mega Memory</span><span class="font-mono subtle">${memories.length}</span></button>
           <button class="nav-item ${ui.settingsTab === 'appearance' ? 'is-active' : ''}" data-settings-tab="appearance" type="button"><span>Theme &amp; Presets</span></button>
         </nav>
@@ -2571,7 +2837,62 @@ document.addEventListener('click', (e) => {
     }
   }
 
+  const openSettingsTab = t.closest('[data-open-settings-tab]');
+  if (openSettingsTab) {
+    ui.page = { kind: 'settings' };
+    ui.settingsTab = openSettingsTab.dataset.openSettingsTab;
+    render();
+    return;
+  }
+
   const stDraft = getSelectedWorkflowStage();
+  const stageTplBtn = t.closest('[data-stage-template]');
+  if (stageTplBtn && stDraft) {
+    const tpl = STAGE_ONBOARD_TEMPLATES[stageTplBtn.dataset.stageTemplate];
+    if (tpl) {
+      stDraft.name = tpl.name;
+      stDraft.kind = tpl.kind;
+      stDraft.instructions = tpl.instructions;
+      stDraft.skillIds = [...(tpl.skillIds || [])];
+      stDraft.mcpConnectorIds = [...(tpl.mcpConnectorIds || [])];
+      stDraft.preGateCommands = structuredClone(tpl.preGateCommands || []);
+      if (tpl.executionMode) stDraft.executionMode = tpl.executionMode;
+      if (tpl.entryGate) stDraft.entryGate = { ...tpl.entryGate };
+      if (tpl.exitGate) stDraft.exitGate = { ...tpl.exitGate };
+      if (tpl.subagents) stDraft.subagents = structuredClone(tpl.subagents);
+      ui.wfDraft.dirty = true;
+      toast(`Applied "${tpl.name}" stage template`);
+      render();
+    }
+    return;
+  }
+
+  const subSkillBtn = t.closest('[data-sub-skill]');
+  if (subSkillBtn && stDraft) {
+    const [idxStr, skId] = subSkillBtn.dataset.subSkill.split(':');
+    const sub = stDraft.subagents?.[Number(idxStr)];
+    if (sub && skId) {
+      const list = sub.skillIds || [];
+      sub.skillIds = list.includes(skId) ? list.filter((x) => x !== skId) : [...list, skId];
+      ui.wfDraft.dirty = true;
+      render();
+    }
+    return;
+  }
+
+  const subMcpBtn = t.closest('[data-sub-mcp]');
+  if (subMcpBtn && stDraft) {
+    const [idxStr, mcpId] = subMcpBtn.dataset.subMcp.split(':');
+    const sub = stDraft.subagents?.[Number(idxStr)];
+    if (sub && mcpId) {
+      const list = sub.mcpConnectorIds || [];
+      sub.mcpConnectorIds = list.includes(mcpId) ? list.filter((x) => x !== mcpId) : [...list, mcpId];
+      ui.wfDraft.dirty = true;
+      render();
+    }
+    return;
+  }
+
   const toggleSkill = t.closest('[data-toggle-skill]');
   if (toggleSkill && stDraft) {
     const sk = toggleSkill.dataset.toggleSkill;
@@ -2635,6 +2956,56 @@ document.addEventListener('click', (e) => {
       toast('Applied pipeline preset');
       return loadBootstrap();
     });
+    return;
+  }
+
+  const skillToggle = t.closest('[data-skill-toggle]');
+  if (skillToggle) {
+    const id = skillToggle.dataset.skillToggle;
+    const nextEnabled = skillToggle.dataset.enabled !== '1';
+    void api(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: nextEnabled }),
+    })
+      .then(() => loadBootstrap())
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
+  const skillDel = t.closest('[data-skill-del]');
+  if (skillDel) {
+    const id = skillDel.dataset.skillDel;
+    void api(`/api/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      .then(() => {
+        toast('Deleted skill');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
+  const mcpToggle = t.closest('[data-mcp-toggle]');
+  if (mcpToggle) {
+    const id = mcpToggle.dataset.mcpToggle;
+    const nextEnabled = mcpToggle.dataset.enabled !== '1';
+    void api(`/api/mcp-connectors/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: nextEnabled }),
+    })
+      .then(() => loadBootstrap())
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
+  const mcpDel = t.closest('[data-mcp-del]');
+  if (mcpDel) {
+    const id = mcpDel.dataset.mcpDel;
+    void api(`/api/mcp-connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      .then(() => {
+        toast('Deleted MCP connector');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
     return;
   }
 
@@ -3064,6 +3435,52 @@ document.addEventListener('submit', (e) => {
     return;
   }
 
+  if (form.id === 'add-skill-form') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    void api('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: String(fd.get('name') || ''),
+        description: String(fd.get('description') || ''),
+        instructions: String(fd.get('instructions') || ''),
+        sourcePath: String(fd.get('sourcePath') || ''),
+        tags: String(fd.get('tags') || ''),
+      }),
+    })
+      .then(() => {
+        form.reset();
+        toast('Added skill to Facto');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
+  if (form.id === 'add-mcp-form') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    void api('/api/mcp-connectors', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: String(fd.get('name') || ''),
+        transport: String(fd.get('transport') || 'stdio'),
+        command: String(fd.get('command') || ''),
+        args: String(fd.get('args') || ''),
+        url: String(fd.get('url') || ''),
+        envKeys: String(fd.get('envKeys') || ''),
+        description: String(fd.get('description') || ''),
+      }),
+    })
+      .then(() => {
+        form.reset();
+        toast('Added MCP connector to Facto');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
   if (form.id === 'add-memory-form') {
     e.preventDefault();
     const fd = new FormData(form);
@@ -3166,6 +3583,13 @@ document.addEventListener('change', (e) => {
       ui.wfDraft.dirty = true;
       render();
     }
+  } else if (el.dataset.subModel !== undefined) {
+    const idx = Number(el.dataset.subModel);
+    if (st.subagents[idx]) {
+      st.subagents[idx].model = el.value || undefined;
+      ui.wfDraft.dirty = true;
+      render();
+    }
   }
 });
 
@@ -3194,6 +3618,12 @@ document.addEventListener('input', (e) => {
   } else if (el.dataset.draftField === 'maxLoops' || el.dataset.draftField === 'maxTokens') {
     st[el.dataset.draftField] = Number(el.value) || 1;
     ui.wfDraft.dirty = true;
+  } else if (el.dataset.subName !== undefined) {
+    const idx = Number(el.dataset.subName);
+    if (st.subagents[idx]) {
+      st.subagents[idx].name = el.value;
+      ui.wfDraft.dirty = true;
+    }
   } else if (el.dataset.subPrompt !== undefined) {
     const idx = Number(el.dataset.subPrompt);
     if (st.subagents[idx]) {
