@@ -34,11 +34,13 @@ export interface PathConflict {
   overlappingPattern: string;
 }
 
+export type BuiltinPipelinePreset = 'solo' | 'production' | 'strict' | 'zazen_factory';
+
 /**
  * Generates clean, zero-YAML built-in SDLC pipeline presets validated by the Tarjan Static Graph Compiler.
  */
 export function createDefaultPipelineConfig(
-  preset: 'solo' | 'production' | 'strict' = 'production',
+  preset: BuiltinPipelinePreset = 'zazen_factory',
   benchOverride?: AgentBenchEntry[],
 ): WorkflowConfig {
   const detectedBench = buildDefaultBenchFromInstalledClis();
@@ -52,6 +54,196 @@ export function createDefaultPipelineConfig(
             { id: 'claude', driver: 'claude-native', binary: 'claude', args: [], model: 'claude-sonnet-4-6', failoverOn: ['hard_429', 'stuck_loop', 'crash'] },
             { id: 'codex', driver: 'codex-native', binary: 'codex', args: [], model: 'gpt-5.2-codex', failoverOn: ['hard_429', 'stuck_loop', 'crash'] },
           ];
+
+  if (preset === 'zazen_factory') {
+    return WorkflowConfigSchema.parse({
+      schemaVersion: 1,
+      id: 'wf-zazen-factory',
+      name: 'Software Factory (6-Stage)',
+      preset: 'zazen_factory',
+      entryStageId: 'intake',
+      stages: [
+        {
+          id: 'intake',
+          name: 'Intake',
+          kind: 'plan',
+          order: 0,
+          enabled: true,
+          executionMode: 'single',
+          agentBench: defaultBench,
+          subagents: [],
+          instructions:
+            'Triage the incoming issue/request. Extract problem statement, constraints, acceptance criteria, and any clarifying questions without editing code.',
+          skillIds: ['repo-map', 'memory-lookup'],
+          mcpConnectorIds: ['factory-mcp', 'github-mcp'],
+          canAskPm: true,
+          sandboxTier: 1,
+          maxLoops: 2,
+          maxTokens: 20_000,
+          maxUsd: 0.4,
+          entryGate: { mode: 'auto' },
+          exitGate: { mode: 'auto' },
+          position: { x: 40, y: 120 },
+        },
+        {
+          id: 'spec',
+          name: 'Spec',
+          kind: 'plan',
+          order: 1,
+          enabled: true,
+          executionMode: 'single',
+          agentBench: defaultBench,
+          subagents: [],
+          instructions:
+            'Produce a tight technical specification: exact files to touch (allowed_paths), architecture invariants, edge cases, and automated test plan.',
+          skillIds: ['repo-map', 'memory-lookup'],
+          mcpConnectorIds: ['factory-mcp'],
+          canAskPm: true,
+          sandboxTier: 1,
+          maxLoops: 2,
+          maxTokens: 28_000,
+          maxUsd: 0.6,
+          entryGate: { mode: 'auto' },
+          exitGate: { mode: 'always_human' },
+          position: { x: 310, y: 120 },
+        },
+        {
+          id: 'build',
+          name: 'Build',
+          kind: 'build',
+          order: 2,
+          enabled: true,
+          executionMode: 'single',
+          agentBench: defaultBench,
+          subagents: [],
+          instructions:
+            'Implement the approved spec cleanly inside the isolated git worktree strictly within allowed_paths. Write focused tests and keep commits minimal.',
+          skillIds: ['repo-map', 'code-edit', 'unit-test'],
+          mcpConnectorIds: ['factory-mcp'],
+          canAskPm: true,
+          sandboxTier: 1,
+          maxLoops: 3,
+          maxTokens: 60_000,
+          maxUsd: 2.0,
+          entryGate: { mode: 'auto' },
+          exitGate: { mode: 'auto' },
+          position: { x: 580, y: 120 },
+        },
+        {
+          id: 'gate',
+          name: 'Gate',
+          kind: 'custom',
+          order: 3,
+          enabled: true,
+          executionMode: 'single',
+          agentBench: defaultBench,
+          subagents: [],
+          instructions:
+            'Deterministic 0-token quality gate: run lint, typecheck, unit tests, and allowed_paths scope audit before spending any reviewer tokens.',
+          skillIds: ['pre-gate'],
+          mcpConnectorIds: [],
+          preGateCommands: [
+            { name: 'Unit Tests', command: 'npm test' },
+          ],
+          canAskPm: false,
+          sandboxTier: 1,
+          maxLoops: 3,
+          maxTokens: 12_000,
+          maxUsd: 0.2,
+          entryGate: { mode: 'auto' },
+          exitGate: { mode: 'auto' },
+          position: { x: 850, y: 120 },
+        },
+        {
+          id: 'review',
+          name: 'Review',
+          kind: 'review',
+          order: 4,
+          enabled: true,
+          executionMode: 'parallel_subagents',
+          agentBench: [...defaultBench].reverse(),
+          subagents: [
+            {
+              id: 'rev-quality',
+              name: 'Code Quality Reviewer',
+              enabled: true,
+              instructions: 'Audit diff for readability, edge cases, maintainability, and adherence to the Spec.',
+              contextScope: 'diff_and_contract',
+              skillIds: ['diff-audit'],
+              mcpConnectorIds: ['factory-mcp'],
+              blocksMergeOnSeverity: 'high',
+            },
+            {
+              id: 'rev-security',
+              name: 'Security Reviewer',
+              enabled: true,
+              instructions: 'Check auth, secret hygiene, injection vectors, and untrusted input boundaries.',
+              contextScope: 'diff_only',
+              skillIds: ['security-audit'],
+              mcpConnectorIds: ['factory-mcp'],
+              blocksMergeOnSeverity: 'high',
+            },
+            {
+              id: 'rev-ux',
+              name: 'UI / UX Reviewer',
+              enabled: true,
+              instructions: 'Verify UI hierarchy, visual polish, accessibility, and interactive flows.',
+              contextScope: 'full_worktree',
+              skillIds: ['playwright-uat'],
+              mcpConnectorIds: ['playwright-mcp'],
+              blocksMergeOnSeverity: 'medium',
+            },
+          ],
+          instructions:
+            'Fan out specialist sub-agents (Code Quality, Security, UI/UX) over the verified diff. Bounce back to Build on blocking findings.',
+          skillIds: ['diff-audit', 'security-audit', 'playwright-uat'],
+          mcpConnectorIds: ['factory-mcp', 'playwright-mcp'],
+          canAskPm: false,
+          sandboxTier: 1,
+          maxLoops: 3,
+          maxTokens: 40_000,
+          maxUsd: 1.2,
+          entryGate: { mode: 'auto' },
+          exitGate: { mode: 'auto' },
+          position: { x: 1120, y: 120 },
+        },
+        {
+          id: 'approve',
+          name: 'Approve',
+          kind: 'deploy',
+          order: 5,
+          enabled: true,
+          executionMode: 'single',
+          agentBench: defaultBench,
+          subagents: [],
+          instructions:
+            'Final human approval gate. Open/verify PR and land cleanly onto main via Serialized Rebase-and-Verify Merge Queue.',
+          skillIds: ['merge-queue'],
+          mcpConnectorIds: ['github-mcp'],
+          canAskPm: false,
+          sandboxTier: 2,
+          maxLoops: 1,
+          maxTokens: 15_000,
+          maxUsd: 0.4,
+          entryGate: { mode: 'always_human' },
+          exitGate: { mode: 'auto' },
+          position: { x: 1390, y: 120 },
+        },
+      ],
+      edges: [
+        { id: 'e-intake-spec', fromStageId: 'intake', toStageId: 'spec', condition: 'on_pass', priority: 0 },
+        { id: 'e-spec-build', fromStageId: 'spec', toStageId: 'build', condition: 'on_pass', priority: 0 },
+        { id: 'e-build-gate', fromStageId: 'build', toStageId: 'gate', condition: 'on_pass', priority: 0 },
+        { id: 'e-gate-bounce', fromStageId: 'gate', toStageId: 'build', condition: 'on_fail_retryable', priority: 0 },
+        { id: 'e-gate-exhausted', fromStageId: 'gate', toStageId: '__escalate__', condition: 'on_exhausted', priority: 1 },
+        { id: 'e-gate-review', fromStageId: 'gate', toStageId: 'review', condition: 'on_pass', priority: 2 },
+        { id: 'e-review-bounce', fromStageId: 'review', toStageId: 'build', condition: 'on_fail_retryable', priority: 0 },
+        { id: 'e-review-exhausted', fromStageId: 'review', toStageId: '__escalate__', condition: 'on_exhausted', priority: 1 },
+        { id: 'e-review-approve', fromStageId: 'review', toStageId: 'approve', condition: 'on_pass', priority: 2 },
+        { id: 'e-approve-done', fromStageId: 'approve', toStageId: '__complete__', condition: 'on_pass', priority: 0 },
+      ],
+    });
+  }
 
   const isSolo = preset === 'solo';
   const isStrict = preset === 'strict';
@@ -227,7 +419,7 @@ export class SdlcEngine {
     this.store = store;
   }
 
-  public ensureDefaultPipeline(projectId: string, preset: 'solo' | 'production' | 'strict' = 'production'): WorkflowConfig {
+  public ensureDefaultPipeline(projectId: string, preset: BuiltinPipelinePreset = 'zazen_factory'): WorkflowConfig {
     const existing = this.store.getActivePipelineVersion<WorkflowConfig>(projectId);
     if (existing) return existing.config;
 
