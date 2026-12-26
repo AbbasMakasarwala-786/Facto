@@ -326,13 +326,14 @@ function buildSvgEdgesMarkup(cfg, selectedEdgeId, draftWire) {
         : edge.condition === 'on_pass'
           ? 'pass'
           : edge.condition;
+    const pillW = Math.max(46, Math.round(labelText.length * 6.4 + 18));
 
     paths += `
       <g class="wf-edge-group ${isSel ? 'is-selected' : ''}" data-select-edge="${esc(edge.id)}">
         <path class="wf-edge-hit" d="${geom.path}" />
         <path class="wf-edge-line ${tone} ${isSel ? 'is-selected' : ''}" d="${geom.path}" marker-end="${marker}" />
         <g class="wf-edge-pill" transform="translate(${geom.labelX}, ${geom.labelY})">
-          <rect x="-44" y="-10" width="88" height="20" rx="4" />
+          <rect x="${-pillW / 2}" y="-10" width="${pillW}" height="20" rx="4" />
           <text text-anchor="middle" dy="3.5">${esc(labelText)}</text>
         </g>
       </g>
@@ -473,9 +474,9 @@ export function renderWorkflowCanvasMarkup(cfg, state) {
       </div>
 
       <div class="wf-canvas-hud">
-        <button class="icon-btn" data-wf-zoom="-0.12" type="button" title="Zoom out">−</button>
+        <button class="icon-btn" data-wf-zoom="-0.12" type="button" title="Zoom out" aria-label="Zoom out">−</button>
         <span class="font-mono subtle" style="font-size:11px;min-width:38px;text-align:center;">${Math.round(zoom * 100)}%</span>
-        <button class="icon-btn" data-wf-zoom="0.12" type="button" title="Zoom in">+</button>
+        <button class="icon-btn" data-wf-zoom="0.12" type="button" title="Zoom in" aria-label="Zoom in">+</button>
         <span class="sep">|</span>
         <button class="btn ghost" style="height:24px;font-size:11px;" data-wf-action="fit" type="button">Fit</button>
         <button class="btn ghost" style="height:24px;font-size:11px;" data-wf-action="auto-layout" type="button">Auto-Layout</button>
@@ -484,7 +485,7 @@ export function renderWorkflowCanvasMarkup(cfg, state) {
       <div class="wf-canvas-legend font-mono">
         <span><i class="wf-leg-dot ok"></i>Pass</span>
         <span><i class="wf-leg-dot warn"></i>Retry Loop</span>
-        <span>Drag nodes · Drag ports to wire · Click edge to edit</span>
+        <span class="wf-leg-hint">Drag nodes · Drag ports to wire · Click edge to edit</span>
       </div>
     </div>
   `;
@@ -564,9 +565,13 @@ export function bindWorkflowCanvasInteractions(viewportEl, cfg, state, callbacks
         const pt = toWorldCoords(ev.clientX, ev.clientY);
         refreshEdgesLive({ x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y, condition });
       };
-      const onUp = (ev) => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+      };
+      const onUp = (ev) => {
+        cleanup();
         const dropEl = document.elementFromPoint(ev.clientX, ev.clientY);
         const targetNode = dropEl?.closest('[data-wf-node]');
         const targetId = targetNode?.getAttribute('data-wf-node');
@@ -576,8 +581,13 @@ export function bindWorkflowCanvasInteractions(viewportEl, cfg, state, callbacks
           refreshEdgesLive(null);
         }
       };
+      const onCancel = () => {
+        cleanup();
+        refreshEdgesLive(null);
+      };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
       return;
     }
 
@@ -608,6 +618,14 @@ export function bindWorkflowCanvasInteractions(viewportEl, cfg, state, callbacks
         nodeEl.style.left = `${stage.position.x}px`;
         nodeEl.style.top = `${stage.position.y}px`;
         // Also keep Start/Complete terminal anchors aligned smoothly
+        if (stageId === cfg.entryStageId) {
+          const startEl = worldEl.querySelector('.wf-terminal-start');
+          if (startEl) {
+            const sPos = getStartPosition(cfg);
+            startEl.style.left = `${sPos.x}px`;
+            startEl.style.top = `${sPos.y}px`;
+          }
+        }
         const completeEl = worldEl.querySelector('.wf-terminal-end');
         if (completeEl) {
           const cPos = getCompletePosition(cfg);
@@ -616,16 +634,43 @@ export function bindWorkflowCanvasInteractions(viewportEl, cfg, state, callbacks
         }
         refreshEdgesLive(null);
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+      };
+      const onUp = () => {
+        cleanup();
         if (moved) {
           callbacks.onDirty();
+        } else {
+          callbacks.onSelectStage(stageId);
         }
-        callbacks.onSelectStage(stageId);
+      };
+      const onCancel = () => {
+        cleanup();
+        stage.position = { x: origX, y: origY };
+        nodeEl.style.left = `${origX}px`;
+        nodeEl.style.top = `${origY}px`;
+        if (stageId === cfg.entryStageId) {
+          const startEl = worldEl.querySelector('.wf-terminal-start');
+          if (startEl) {
+            const sPos = getStartPosition(cfg);
+            startEl.style.left = `${sPos.x}px`;
+            startEl.style.top = `${sPos.y}px`;
+          }
+        }
+        const completeEl = worldEl.querySelector('.wf-terminal-end');
+        if (completeEl) {
+          const cPos = getCompletePosition(cfg);
+          completeEl.style.left = `${cPos.x}px`;
+          completeEl.style.top = `${cPos.y}px`;
+        }
+        refreshEdgesLive(null);
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
       return;
     }
 
@@ -646,16 +691,24 @@ export function bindWorkflowCanvasInteractions(viewportEl, cfg, state, callbacks
       state.panY = startPanY + dy;
       worldEl.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
     };
-    const onUp = () => {
+    const cleanup = () => {
       viewportEl.classList.remove('is-panning');
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+    const onUp = () => {
+      cleanup();
       if (!panned) {
         callbacks.onClearSelection();
       }
     };
+    const onCancel = () => {
+      cleanup();
+    };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   });
 }
 

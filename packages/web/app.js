@@ -117,6 +117,113 @@ const SVG_DIFF = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" st
 const SVG_CLOSE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>`;
 const SVG_FLOW = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="4.5" height="4" rx="0.8"/><rect x="10" y="2.5" width="4.5" height="4" rx="0.8"/><rect x="5.8" y="10" width="4.5" height="4" rx="0.8"/><path d="M6 4.5h4M12.2 6.5v2.2c0 1.2-1 1.8-2 2.2M3.8 6.5v2.2c0 1.2 1 1.8 2 2.2"/></svg>`;
 
+const FACTO_VERSION = 'v0.1.0';
+const PAIRING_TOKEN_KEY = 'facto.pairingToken';
+const MAX_TASK_EVENTS = 500;
+
+const CLI_INSTALL_GUIDE = [
+  { id: 'claude', name: 'Claude Code', cmd: 'npm install -g @anthropic-ai/claude-code' },
+  { id: 'codex', name: 'OpenAI Codex CLI', cmd: 'npm install -g @openai/codex' },
+  { id: 'agy', name: 'Antigravity CLI (agy)', cmd: 'curl -fsSL https://antigravity.google/install.sh | sh' },
+  { id: 'opencode', name: 'OpenCode', cmd: 'npm install -g opencode-ai' },
+  { id: 'gemini', name: 'Gemini CLI', cmd: 'npm install -g @google/gemini-cli' },
+];
+
+// Capture ?token=... on boot into sessionStorage ONLY and strip from address bar
+(function capturePairingTokenFromUrl() {
+  try {
+    const url = new URL(window.location.href);
+    const tok = url.searchParams.get('token');
+    if (tok && tok.trim()) {
+      window.sessionStorage.setItem(PAIRING_TOKEN_KEY, tok.trim());
+      url.searchParams.delete('token');
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState(null, '', next);
+    }
+  } catch {
+    // ignore URL parse issues
+  }
+})();
+
+function getPairingToken() {
+  try {
+    return window.sessionStorage.getItem(PAIRING_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function setPairingToken(token) {
+  try {
+    if (token && token.trim()) {
+      window.sessionStorage.setItem(PAIRING_TOKEN_KEY, token.trim());
+    } else {
+      window.sessionStorage.removeItem(PAIRING_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function safeExternalUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+  } catch {
+    // invalid URL
+  }
+  return '';
+}
+
+function diffAnchorId(filePath) {
+  const str = String(filePath || '');
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const slug = str
+    .replace(/[^a-z0-9]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'file';
+  return `diff-file-${slug}-${(h >>> 0).toString(36)}`;
+}
+
+function escapeCssAttr(val) {
+  const s = String(val ?? '');
+  if (typeof window !== 'undefined' && window.CSS && typeof window.CSS.escape === 'function') {
+    return window.CSS.escape(s);
+  }
+  return s.replace(/["\\]/g, '\\$&');
+}
+
+function getEventKey(ev) {
+  if (!ev) return '';
+  if (ev.id !== undefined && ev.id !== null) return `id:${ev.id}`;
+  if (ev.seq !== undefined && ev.seq !== null) return `seq:${ev.seq}`;
+  return `fb:${ev.ts || ''}|${ev.stageId || ''}|${ev.laneId || ''}|${ev.payload?.type || ''}|${ev.payload?.turnId || ev.payload?.toolCallId || ''}`;
+}
+
+function dedupeAndCapEvents(events) {
+  const seen = new Set();
+  const deduped = [];
+  for (const ev of events || []) {
+    const key = getEventKey(ev);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    deduped.push(ev);
+  }
+  const totalCount = deduped.length;
+  if (totalCount > MAX_TASK_EVENTS) {
+    return {
+      events: deduped.slice(totalCount - MAX_TASK_EVENTS),
+      totalCount,
+      truncated: totalCount - MAX_TASK_EVENTS,
+    };
+  }
+  return { events: deduped, totalCount, truncated: 0 };
+}
+
 const ui = {
   data: null,
   activeProjectId: null,
@@ -132,7 +239,7 @@ const ui = {
   pmPhase: '',
   pmStartedAt: null,
   page: { kind: 'workspace' }, // 'workspace' | 'task' | 'stage' (Visual Workflow Studio) | 'settings'
-  settingsTab: 'repos', // 'repos' | 'clis' | 'memory' | 'appearance'
+  settingsTab: 'repos', // 'repos' | 'clis' | 'skills' | 'mcps' | 'integrations' | 'memory' | 'appearance'
   inspectorOpen: false, // Diff / Inspector drawer CLOSED by default for full-focus chat
   taskSideTab: 'diff', // 'diff' | 'checks' | 'contract' | 'askpm'
   sessionRailOpen: true,
@@ -141,9 +248,29 @@ const ui = {
   composerMode: 'accept-edits',
   activeDiffComment: null, // { filePath, lineNumber }
   taskEvents: [],
+  taskEventsTotalCount: 0,
+  taskEventsTruncated: 0,
   taskEscalations: [],
   taskLiveDiff: null,
+  taskCreatedPrs: {}, // taskId -> { prUrl, prNumber, branch }
   tasteProposal: null,
+  offlineError: null,
+  authRequired: false,
+  integrations: null, // { github: {...}, jira: {...} }
+  integrationsLoading: false,
+  integrationsError: null,
+  githubIssues: [],
+  githubIssuesRepo: '',
+  githubIssuesLoading: false,
+  githubIssuesError: null,
+  githubPrs: [],
+  githubPrsLoading: false,
+  githubPrsError: null,
+  jiraIssues: [],
+  jiraIssuesLoading: false,
+  jiraIssuesError: null,
+  importModalTab: 'github', // 'github' | 'jira'
+  importTargetProjectId: null,
   wfDraft: null, // { projectId, versionNum, config, dirty }
   wfCanvas: {
     panX: 28,
@@ -173,24 +300,126 @@ function esc(v) {
     .replace(/"/g, '&quot;');
 }
 
-function toast(msg, tone = 'ok') {
+function toast(msg, tone = 'ok', opts = {}) {
   const region = document.getElementById('toast-region');
   if (!region) return;
   const el = document.createElement('div');
-  el.className = `toast ${tone === 'warn' ? 'warn' : ''}`;
+  el.className = `toast ${tone === 'warn' ? 'warn' : tone === 'err' ? 'err' : ''}`;
   el.textContent = msg;
+  const safeHref = opts.href ? safeExternalUrl(opts.href) : '';
+  if (safeHref) {
+    const space = document.createTextNode(' ');
+    const a = document.createElement('a');
+    a.href = safeHref;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = opts.linkLabel || 'Open';
+    el.appendChild(space);
+    el.appendChild(a);
+  }
   region.appendChild(el);
-  setTimeout(() => el.remove(), 4000);
+  setTimeout(() => el.remove(), opts.durationMs || 4500);
+}
+
+let confirmResolver = null;
+function showConfirmDialog({ title = 'Confirm Action', message = '', confirmLabel = 'Confirm', danger = true } = {}) {
+  const modal = document.getElementById('confirm-modal');
+  const titleEl = document.getElementById('confirm-modal-title');
+  const msgEl = document.getElementById('confirm-modal-message');
+  const okBtn = document.getElementById('btn-ok-confirm');
+  if (!modal || !titleEl || !msgEl || !okBtn) {
+    return Promise.resolve(false);
+  }
+  if (confirmResolver) {
+    const prev = confirmResolver;
+    confirmResolver = null;
+    prev(false);
+  }
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  okBtn.textContent = confirmLabel;
+  okBtn.className = `btn ${danger ? 'danger' : 'primary'}`;
+  modal.classList.remove('hidden');
+  okBtn.focus();
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+  });
+}
+
+function closeConfirmDialog(result) {
+  document.getElementById('confirm-modal')?.classList.add('hidden');
+  if (confirmResolver) {
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    resolve(Boolean(result));
+  }
+}
+
+function openPairingTokenModal(errorMsg = '') {
+  const modal = document.getElementById('pairing-token-modal');
+  const errEl = document.getElementById('pairing-token-error');
+  const input = document.getElementById('pairing-token-input');
+  if (!modal) return;
+  if (errEl) {
+    errEl.textContent = errorMsg;
+    errEl.classList.toggle('hidden', !errorMsg);
+  }
+  modal.classList.remove('hidden');
+  input?.focus();
+}
+
+function closePairingTokenModal() {
+  document.getElementById('pairing-token-modal')?.classList.add('hidden');
+  const errEl = document.getElementById('pairing-token-error');
+  if (errEl) errEl.classList.add('hidden');
+}
+
+function setOfflineBanner(message) {
+  ui.offlineError = message || null;
+  const banner = document.getElementById('offline-banner');
+  const textEl = document.getElementById('offline-banner-text');
+  if (!banner || !textEl) return;
+  if (ui.offlineError) {
+    textEl.textContent = ui.offlineError;
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+function setSseIndicator(state, label) {
+  const dot = document.getElementById('live-status-dot') || document.querySelector('#live-indicator .dot');
+  const txt = document.getElementById('live-status-text');
+  if (dot) {
+    dot.className = `dot ${state === 'ok' ? 'ok' : state === 'warn' ? 'warn' : 'err'}`;
+  }
+  if (txt) {
+    txt.textContent = label;
+  }
 }
 
 async function api(url, opts = {}) {
+  const token = getPairingToken();
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
+    headers,
   });
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    ui.authRequired = true;
+    openPairingTokenModal(body.error || 'Enter a valid pairing token to access this daemon.');
+    const err = new Error(body.error || 'Pairing token required (HTTP 401)');
+    err.status = 401;
+    throw err;
+  }
   if (!res.ok) {
-    throw new Error(body.error || (Array.isArray(body.errors) ? body.errors.join('; ') : `HTTP ${res.status}`));
+    const err = new Error(body.error || (Array.isArray(body.errors) ? body.errors.join('; ') : `HTTP ${res.status}`));
+    err.status = res.status;
+    throw err;
   }
   return body;
 }
@@ -313,55 +542,261 @@ function getProject(id) {
   return ui.data?.projects?.find((p) => p.id === id) || null;
 }
 
-async function loadBootstrap() {
-  ui.data = await api('/api/bootstrap');
-  if (!ui.activeProjectId || !ui.data.projects.some((p) => p.id === ui.activeProjectId)) {
-    ui.activeProjectId = ui.data.projects[0]?.id || null;
+let taskDetailSeq = 0;
+let activeEventSource = null;
+let pmDeltaRaf = null;
+let pmDeltaPendingScroll = false;
+
+function cancelPmDeltaRaf() {
+  if (pmDeltaRaf !== null) {
+    window.cancelAnimationFrame(pmDeltaRaf);
+    pmDeltaRaf = null;
   }
-  document.documentElement.setAttribute('data-theme', ui.data.settings?.theme || 'dark');
-  if (ui.activeProjectId) {
-    await loadPmThread(ui.activeProjectId);
+  pmDeltaPendingScroll = false;
+}
+
+function schedulePmDeltaPaint() {
+  if (pmDeltaRaf !== null) return;
+  pmDeltaRaf = window.requestAnimationFrame(() => {
+    pmDeltaRaf = null;
+    const liveEl = document.getElementById('pm-live-stream');
+    const phaseEl = document.getElementById('pm-live-phase');
+    if (phaseEl && ui.pmPhase) phaseEl.textContent = ui.pmPhase;
+    if (liveEl) {
+      const feed = document.getElementById('pm-chat-feed');
+      const nearBottom = !feed || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 96;
+      liveEl.innerHTML = renderMarkdown(ui.pmLiveBuffer);
+      if (feed && (nearBottom || pmDeltaPendingScroll)) {
+        feed.scrollTop = feed.scrollHeight;
+      }
+      pmDeltaPendingScroll = false;
+    } else if (ui.page.kind === 'workspace') {
+      render();
+    }
+  });
+}
+
+async function loadBootstrap({ skipIfEditingWorkflow = false } = {}) {
+  try {
+    const data = await api('/api/bootstrap');
+    ui.data = data;
+    ui.authRequired = false;
+    setOfflineBanner(null);
+    if (!ui.activeProjectId || !ui.data.projects.some((p) => p.id === ui.activeProjectId)) {
+      ui.activeProjectId = ui.data.projects[0]?.id || null;
+    }
+    document.documentElement.setAttribute('data-theme', ui.data.settings?.theme || 'dark');
+    if (ui.activeProjectId) {
+      await loadPmThread(ui.activeProjectId);
+    } else {
+      ui.pmMessages = [];
+      ui.pmProductMemories = [];
+      ui.pmThinking = false;
+      ui.pmLiveBuffer = '';
+      ui.pmPhase = '';
+      ui.pmStartedAt = null;
+    }
+    if (ui.page.kind === 'task' && ui.page.taskId) {
+      await loadTaskDetail(ui.page.taskId);
+    }
+    if (skipIfEditingWorkflow && isEditingWorkflowInspector()) {
+      renderTopbar();
+      return;
+    }
+    render();
+  } catch (err) {
+    if (err?.status === 401) {
+      setSseIndicator('err', 'auth');
+      return;
+    }
+    const msg = `Cannot reach Facto daemon: ${err?.message || 'network error'}`;
+    setOfflineBanner(msg);
+    setSseIndicator('err', 'offline');
+    if (!ui.data) {
+      renderOfflineFallback();
+    }
   }
-  if (ui.page.kind === 'task') {
-    await loadTaskDetail(ui.page.taskId);
-  }
-  render();
+}
+
+function renderOfflineFallback() {
+  const root = document.getElementById('root-view');
+  if (!root) return;
+  const metaEl = document.getElementById('topbar-repo-meta');
+  if (metaEl) metaEl.textContent = 'Daemon unreachable';
+  root.innerHTML = `
+    <div class="onboarding-panel">
+      <div>
+        <h2>Daemon unreachable</h2>
+        <p class="muted" style="margin:0;">Facto web UI could not connect to the local daemon. Make sure <span class="font-mono">facto up</span> is running, then retry.</p>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="btn-offline-fallback-retry" type="button">Retry Connection</button>
+      </div>
+    </div>
+  `;
 }
 
 async function loadPmThread(projectId) {
-  const pm = await api(`/api/projects/${encodeURIComponent(projectId)}/pm`);
-  ui.pmMessages = pm.messages || [];
-  ui.pmProductMemories = pm.productMemories || [];
-  ui.pmThinking = Boolean(pm.thinking);
-  if (ui.pmThinking && pm.pmState) {
-    ui.pmStartedAt = pm.pmState.startedAt || ui.pmStartedAt || new Date().toISOString();
-    ui.pmPhase = pm.pmState.phase || ui.pmPhase || 'Connecting to CLI…';
-    if (pm.pmState.liveText && pm.pmState.liveText.length > ui.pmLiveBuffer.length) {
-      ui.pmLiveBuffer = pm.pmState.liveText;
+  if (!projectId) return;
+  try {
+    const pm = await api(`/api/projects/${encodeURIComponent(projectId)}/pm`);
+    if (projectId !== ui.activeProjectId) return;
+    ui.pmMessages = pm.messages || [];
+    ui.pmProductMemories = pm.productMemories || [];
+    ui.pmThinking = Boolean(pm.thinking);
+    if (ui.pmThinking && pm.pmState) {
+      ui.pmStartedAt = pm.pmState.startedAt || ui.pmStartedAt || new Date().toISOString();
+      ui.pmPhase = pm.pmState.phase || ui.pmPhase || 'Connecting to CLI…';
+      if (pm.pmState.liveText && pm.pmState.liveText.length > ui.pmLiveBuffer.length) {
+        ui.pmLiveBuffer = pm.pmState.liveText;
+      }
+    } else {
+      cancelPmDeltaRaf();
+      ui.pmLiveBuffer = '';
+      ui.pmPhase = '';
+      ui.pmStartedAt = null;
     }
-  } else {
-    ui.pmLiveBuffer = '';
-    ui.pmPhase = '';
-    ui.pmStartedAt = null;
+  } catch (err) {
+    if (err?.status !== 401) {
+      toast(`Failed to load PM thread: ${err.message}`, 'warn');
+    }
   }
 }
 
 async function loadTaskDetail(taskId) {
-  const [evRes, diffRes] = await Promise.all([
-    api(`/api/tasks/${encodeURIComponent(taskId)}/events`),
-    api(`/api/tasks/${encodeURIComponent(taskId)}/diff`),
-  ]);
-  ui.taskEvents = evRes.events || [];
-  ui.taskEscalations = evRes.escalations || [];
-  ui.taskLiveDiff = diffRes;
+  if (!taskId) return;
+  const seq = ++taskDetailSeq;
+  try {
+    const [evRes, diffRes] = await Promise.all([
+      api(`/api/tasks/${encodeURIComponent(taskId)}/events`),
+      api(`/api/tasks/${encodeURIComponent(taskId)}/diff`),
+    ]);
+    if (seq !== taskDetailSeq) return;
+    if (ui.page.kind !== 'task' || ui.page.taskId !== taskId) return;
+    const capped = dedupeAndCapEvents(evRes.events || []);
+    ui.taskEvents = capped.events;
+    ui.taskEventsTotalCount = capped.totalCount;
+    ui.taskEventsTruncated = capped.truncated;
+    ui.taskEscalations = evRes.escalations || [];
+    ui.taskLiveDiff = diffRes;
+  } catch (err) {
+    if (seq !== taskDetailSeq) return;
+    if (err?.status !== 401) {
+      toast(`Failed to load task ${taskId}: ${err.message}`, 'warn');
+    }
+  }
+}
+
+async function loadIntegrations({ silent = false } = {}) {
+  ui.integrationsLoading = true;
+  ui.integrationsError = null;
+  if (!silent && ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+  try {
+    ui.integrations = await api('/api/integrations');
+    if (ui.integrations?.github?.defaultRepo && !ui.githubIssuesRepo) {
+      ui.githubIssuesRepo = ui.integrations.github.defaultRepo;
+    }
+  } catch (err) {
+    ui.integrationsError = err.message;
+    if (!silent && err?.status !== 401) toast(`Integrations: ${err.message}`, 'warn');
+  } finally {
+    ui.integrationsLoading = false;
+    if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+    if (!document.getElementById('import-issue-modal')?.classList.contains('hidden')) {
+      renderImportIssueModalBody();
+    }
+  }
+}
+
+async function fetchGithubIssues(repoOverride) {
+  const repo = repoOverride !== undefined ? repoOverride : (ui.githubIssuesRepo || ui.integrations?.github?.defaultRepo || '');
+  ui.githubIssuesLoading = true;
+  ui.githubIssuesError = null;
+  if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+  if (!document.getElementById('import-issue-modal')?.classList.contains('hidden')) renderImportIssueModalBody();
+  try {
+    const qs = new URLSearchParams({ state: 'open' });
+    if (repo.trim()) qs.set('repo', repo.trim());
+    const res = await api(`/api/integrations/github/issues?${qs.toString()}`);
+    ui.githubIssues = Array.isArray(res.items) ? res.items : [];
+  } catch (err) {
+    ui.githubIssuesError = err.message;
+  } finally {
+    ui.githubIssuesLoading = false;
+    if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+    if (!document.getElementById('import-issue-modal')?.classList.contains('hidden')) renderImportIssueModalBody();
+  }
+}
+
+async function fetchGithubPrs(repoOverride) {
+  const repo = repoOverride !== undefined ? repoOverride : (ui.githubIssuesRepo || ui.integrations?.github?.defaultRepo || '');
+  ui.githubPrsLoading = true;
+  ui.githubPrsError = null;
+  if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+  try {
+    const qs = new URLSearchParams({ state: 'open' });
+    if (repo.trim()) qs.set('repo', repo.trim());
+    const res = await api(`/api/integrations/github/prs?${qs.toString()}`);
+    ui.githubPrs = Array.isArray(res.items) ? res.items : [];
+  } catch (err) {
+    ui.githubPrsError = err.message;
+  } finally {
+    ui.githubPrsLoading = false;
+    if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+  }
+}
+
+async function fetchJiraIssues(jqlOverride) {
+  const jql = jqlOverride !== undefined ? jqlOverride : (ui.integrations?.jira?.jql || '');
+  ui.jiraIssuesLoading = true;
+  ui.jiraIssuesError = null;
+  if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+  if (!document.getElementById('import-issue-modal')?.classList.contains('hidden')) renderImportIssueModalBody();
+  try {
+    const qs = new URLSearchParams();
+    if (jql.trim()) qs.set('jql', jql.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await api(`/api/integrations/jira/issues${suffix}`);
+    ui.jiraIssues = Array.isArray(res.items) ? res.items : [];
+  } catch (err) {
+    ui.jiraIssuesError = err.message;
+  } finally {
+    ui.jiraIssuesLoading = false;
+    if (ui.page.kind === 'settings' && ui.settingsTab === 'integrations') render();
+    if (!document.getElementById('import-issue-modal')?.classList.contains('hidden')) renderImportIssueModalBody();
+  }
+}
+
+function isEditingWorkflowInspector() {
+  if (ui.page.kind !== 'stage') return false;
+  if (ui.wfDraft?.dirty || wfSaveInFlight) return true;
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('.wf-inspector')) {
+    const tag = active.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  }
+  return false;
 }
 
 function connectSse() {
-  const txt = document.getElementById('live-status-text');
+  if (activeEventSource) {
+    try {
+      activeEventSource.close();
+    } catch {
+      // ignore
+    }
+    activeEventSource = null;
+  }
   try {
-    const es = new EventSource('/api/stream');
+    const token = getPairingToken();
+    const url = token ? `/api/stream?token=${encodeURIComponent(token)}` : '/api/stream';
+    const es = new EventSource(url);
+    activeEventSource = es;
+    es.onopen = () => {
+      setSseIndicator('ok', 'live');
+    };
     es.addEventListener('connected', () => {
-      if (txt) txt.textContent = 'live';
+      setSseIndicator('ok', 'live');
     });
     es.addEventListener('pm.status', (ev) => {
       try {
@@ -388,60 +823,77 @@ function connectSse() {
           ui.pmThinking = true;
           if (d.phase) ui.pmPhase = d.phase;
           ui.pmLiveBuffer += d.delta || '';
-          const liveEl = document.getElementById('pm-live-stream');
-          const phaseEl = document.getElementById('pm-live-phase');
-          if (phaseEl && ui.pmPhase) phaseEl.textContent = ui.pmPhase;
-          if (liveEl) {
-            liveEl.innerHTML = renderMarkdown(ui.pmLiveBuffer);
-            const feed = document.getElementById('pm-chat-feed');
-            if (feed) feed.scrollTop = feed.scrollHeight;
-          } else {
-            render();
-          }
+          schedulePmDeltaPaint();
         }
       } catch {
         // ignore
       }
     });
     es.addEventListener('pm.updated', () => {
-      void loadBootstrap();
+      cancelPmDeltaRaf();
+      void loadBootstrap({ skipIfEditingWorkflow: true });
     });
     es.addEventListener('task.event', (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (ui.page.kind === 'task' && d.taskId === ui.page.taskId && d.event) {
-          ui.taskEvents.push(d.event);
+          const newKey = getEventKey(d.event);
+          const alreadyExists = newKey && ui.taskEvents.some((x) => getEventKey(x) === newKey);
+          if (!alreadyExists) {
+            ui.taskEvents.push(d.event);
+            ui.taskEventsTotalCount = Math.max(ui.taskEventsTotalCount + 1, ui.taskEvents.length);
+            if (ui.taskEvents.length > MAX_TASK_EVENTS) {
+              const drop = ui.taskEvents.length - MAX_TASK_EVENTS;
+              ui.taskEvents = ui.taskEvents.slice(drop);
+              ui.taskEventsTruncated += drop;
+            }
+          }
           render();
           return;
         }
       } catch {
         // fallback full reload
       }
-      void loadBootstrap();
+      void loadBootstrap({ skipIfEditingWorkflow: true });
     });
-    es.addEventListener('state.changed', () => void loadBootstrap());
-    es.addEventListener('pipeline.updated', () => void loadBootstrap());
-    es.addEventListener('usage.updated', () => void loadBootstrap());
-    es.addEventListener('quota.scheduled', () => void loadBootstrap());
+    es.addEventListener('state.changed', () => void loadBootstrap({ skipIfEditingWorkflow: true }));
+    es.addEventListener('pipeline.updated', () => {
+      void loadBootstrap({ skipIfEditingWorkflow: true });
+    });
+    es.addEventListener('usage.updated', () => void loadBootstrap({ skipIfEditingWorkflow: true }));
+    es.addEventListener('quota.scheduled', () => void loadBootstrap({ skipIfEditingWorkflow: true }));
     es.addEventListener('quota.resumed', () => {
       toast('CLI credits refreshed — Facto auto-resumed work');
-      void loadBootstrap();
+      void loadBootstrap({ skipIfEditingWorkflow: true });
     });
     es.onerror = () => {
-      if (txt) txt.textContent = 'reconnecting';
+      if (ui.authRequired) {
+        setSseIndicator('err', 'auth');
+      } else if (es.readyState === EventSource.CLOSED) {
+        setSseIndicator('err', 'offline');
+      } else {
+        setSseIndicator('warn', 'reconnecting');
+      }
     };
   } catch {
-    if (txt) txt.textContent = 'local';
+    setSseIndicator('err', 'local');
   }
 }
 
 function renderTopbar() {
+  const projects = ui.data?.projects || [];
   const proj = getProject(ui.activeProjectId);
   const metaEl = document.getElementById('topbar-repo-meta');
-  if (metaEl && proj) {
-    const branch = proj.git?.branch ? `${proj.git.branch}@${proj.git.headSha || ''}` : 'no git';
+  if (metaEl && ui.data) {
     const cliCount = (ui.data.detectedClis || []).filter((c) => c.driver !== 'runtime' && c.found).length;
-    metaEl.textContent = `${proj.name} (${branch}) · ${cliCount} CLI ready`;
+    if (proj) {
+      const branch = proj.git?.branch ? `${proj.git.branch}@${proj.git.headSha || ''}` : 'no git';
+      metaEl.textContent = `${proj.name} (${branch}) · ${cliCount} CLI ready`;
+    } else if (projects.length === 0) {
+      metaEl.textContent = `No repository connected · ${cliCount} CLI ready`;
+    } else {
+      metaEl.textContent = `${cliCount} CLI ready`;
+    }
   }
 
   const tasks = ui.data?.tasks || [];
@@ -574,16 +1026,25 @@ function renderWorkspacePage() {
 
       <div class="pm-feed" id="pm-chat-feed">
         ${
-          ui.pmMessages.length === 0 && !ui.pmThinking
+          !activeProj
             ? `
             <div class="pm-turn">
               <div class="pm-turn-body muted">
-                Connected to <span class="font-mono" style="color:var(--fg);">${esc(activeProj?.repoPath || '')}</span>.<br/><br/>
+                No repository connected yet.<br/><br/>
+                Add a local git repository using <strong>+ Repo</strong> above (or connect GitHub / Jira in Settings → Integrations) to start talking with the Product Manager.
+              </div>
+            </div>
+          `
+            : ui.pmMessages.length === 0 && !ui.pmThinking
+              ? `
+            <div class="pm-turn">
+              <div class="pm-turn-body muted">
+                Connected to <span class="font-mono" style="color:var(--fg);">${esc(activeProj.repoPath || activeProj.name)}</span>.<br/><br/>
                 Describe what you want to build and why it matters. The Product Manager stays focused on features, user flows, and expected outcomes—then delegates scoped tasks into isolated git worktrees on your Assembly Line.
               </div>
             </div>
           `
-            : ui.pmMessages
+              : ui.pmMessages
                 .map(
                   (m) => `
               <div class="pm-turn ${m.role === 'user' ? 'is-user' : ''}">
@@ -633,18 +1094,74 @@ function renderWorkspacePage() {
           id="pm-chat-input"
           rows="2"
           required
-          ${ui.pmThinking ? 'disabled' : ''}
-          placeholder="Discuss product requirements, user flows, or edge cases for ${esc(activeProj?.name || 'this repo')}..."
+          ${ui.pmThinking || !activeProj ? 'disabled' : ''}
+          placeholder="${activeProj ? `Discuss product requirements, user flows, or edge cases for ${esc(activeProj.name)}...` : 'Add a git repository first to chat with the PM...'}"
         ></textarea>
         <div class="row-between">
-          <span class="subtle" style="font-size:11px;">Runs real CLI agent in read-only plan mode</span>
-          <button class="btn primary" type="submit" ${ui.pmThinking ? 'disabled' : ''}>${ui.pmThinking ? 'Running...' : 'Send to PM'}</button>
+          <span class="subtle" style="font-size:11px;">${activeProj ? 'Runs real CLI agent in read-only plan mode' : 'Waiting for repository'}</span>
+          <button class="btn primary" type="submit" ${ui.pmThinking || !activeProj ? 'disabled' : ''}>${ui.pmThinking ? 'Running...' : 'Send to PM'}</button>
         </div>
       </form>
     </section>
   `;
 
-  const boardHtml = `
+  const detectedList = ui.data.detectedClis || [];
+  const realCliCount = detectedList.filter((c) => c.driver !== 'runtime' && c.found).length;
+
+  const cliOnboardingRowsHtml = CLI_INSTALL_GUIDE.map((item) => {
+    const match = detectedList.find((c) => c.id === item.id || String(c.name || '').toLowerCase().includes(item.id));
+    const found = Boolean(match?.found);
+    return `
+      <div class="cli-install-row">
+        <div class="row" style="gap:8px;min-width:0;">
+          <span class="dot ${found ? 'ok' : ''}"></span>
+          <strong>${esc(item.name)}</strong>
+          <span class="tag ${found ? 'ok' : ''} font-mono">${found ? esc(match?.version || 'installed') : 'not found'}</span>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;">
+          ${found ? '' : `<code class="cli-cmd-code">${esc(item.cmd)}</code><button class="btn ghost" style="height:22px;font-size:11px;" data-copy-text="${esc(item.cmd)}" type="button">Copy</button>`}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  const onboardingHtml = `
+    <div class="onboarding-panel">
+      <div>
+        <h2>Welcome to Facto <span class="font-mono subtle" style="font-size:12px;font-weight:400;">${FACTO_VERSION}</span></h2>
+        <p class="muted" style="margin:0;">Connect a local git repository and at least one coding CLI to start orchestrating tasks from Product Manager intent to verified merges.</p>
+      </div>
+      <div class="row wrap" style="gap:8px;">
+        <button class="btn primary" data-action="onboarding-add-repo" type="button">Add Git Repository</button>
+        <button class="btn" data-open-settings-tab="integrations" type="button">Connect GitHub / Jira</button>
+        <button class="btn ghost" data-open-settings-tab="clis" type="button">CLIs &amp; Usage</button>
+      </div>
+      <div class="onboarding-section">
+        <div class="row-between">
+          <h3>Coding CLIs (${realCliCount} ready)</h3>
+          <button class="btn ghost" style="height:22px;font-size:11px;" data-action="refresh-models" type="button">Re-scan</button>
+        </div>
+        <div>${cliOnboardingRowsHtml}</div>
+      </div>
+    </div>
+  `;
+
+  const boardHtml =
+    projects.length === 0
+      ? `
+    <section class="board-pane" aria-label="Getting Started">
+      <div class="pane-bar">
+        <div class="row">
+          <h2>SDLC Assembly Line</h2>
+        </div>
+        <div class="row">
+          <button class="btn ghost" style="height:24px;" data-open-settings-tab="integrations" type="button">Integrations</button>
+        </div>
+      </div>
+      ${onboardingHtml}
+    </section>
+  `
+      : `
     <section class="board-pane" aria-label="SDLC Assembly Line">
       <div class="pane-bar">
         <div class="row">
@@ -662,6 +1179,7 @@ function renderWorkspacePage() {
           }
         </div>
         <div class="row">
+          <button class="btn ghost" style="height:24px;" data-action="open-import-issue" type="button" title="Import issue from GitHub or Jira">Import Issue</button>
           <span class="font-mono subtle" style="font-size:11px;">v${pipeEntry?.versionNum ?? 1}</span>
           ${
             pipeEntry?.canUndo
@@ -674,9 +1192,20 @@ function renderWorkspacePage() {
         </div>
       </div>
 
+      ${
+        realCliCount === 0
+          ? `
+          <div class="inline-notice">
+            <span>No coding CLIs detected (claude, codex, agy, opencode, gemini). Install one to run live agent turns.</span>
+            <button class="btn" style="height:22px;font-size:11px;" data-open-settings-tab="clis" type="button">Setup CLIs</button>
+          </div>
+        `
+          : ''
+      }
+
       <div class="board-columns">
         ${stages
-          .map((stage) => {
+          .map((stage, colIdx) => {
             const colTasks = tasks
               .filter((t) => t.currentStageId === stage.id)
               .sort((a, b) => Number(b.needsHuman) - Number(a.needsHuman));
@@ -696,11 +1225,12 @@ function renderWorkspacePage() {
                       data-project="${esc(pipeProjId)}"
                       type="button"
                       title="Configure ${esc(stage.name)}"
+                      aria-label="Configure ${esc(stage.name)}"
                     >${SVG_GEAR}</button>
                   </div>
                 </div>
 
-                <div class="stage-col-list">
+                <div class="stage-col-list" data-stage-col="${esc(stage.id || colIdx)}">
                   ${
                     colTasks.length === 0
                       ? `<div class="empty-cell">No tasks in ${esc(stage.name)}</div>`
@@ -933,8 +1463,9 @@ function renderActivityStepRow(t) {
   const dur = t.durationMs ? `${(t.durationMs / 1000).toFixed(1)}s` : '';
   const isErr = t.status === 'error';
   const isWrite = t.toolKind === 'edit';
-  const rawFile = t.input?.Path || t.input?.path || t.input?.file_path || '';
-  const shortFile = typeof rawFile === 'string' && rawFile ? rawFile.split('/').slice(-2).join('/') : '';
+  const rawFile = t.input?.Path || t.input?.path || t.input?.file_path || t.input?.filePath || t.input?.TargetFile || '';
+  const diffTargetPath = typeof rawFile === 'string' ? rawFile.replace(/\\/g, '/').trim() : '';
+  const detailsKey = `step:${t.toolCallId || `${t.ev?.seq || ''}:${t.name}`}`;
 
   const parts = [];
   if (t.input && Object.keys(t.input).length > 0 && t.toolKind === 'shell') {
@@ -946,7 +1477,7 @@ function renderActivityStepRow(t) {
   const detailBody = parts.join('\n\n');
 
   return `
-    <details class="ag-step" ${isErr ? 'open' : ''}>
+    <details class="ag-step" data-details-key="${esc(detailsKey)}" ${isErr ? 'open' : ''}>
       <summary>
         <span class="orca-tool-left">
           ${t.status === 'running' ? '<span class="spinner"></span>' : toolIconSvg(t.toolKind)}
@@ -956,7 +1487,7 @@ function renderActivityStepRow(t) {
           </span>
         </span>
         <span class="row">
-          ${isWrite && shortFile ? `<button class="ag-diff-link" data-open-file-diff="${esc(shortFile)}" type="button">Diff →</button>` : ''}
+          ${isWrite && diffTargetPath ? `<button class="ag-diff-link" data-open-file-diff="${esc(diffTargetPath)}" type="button">Diff →</button>` : ''}
           ${dur ? `<span class="font-mono subtle" style="font-size:10.5px;">${esc(dur)}</span>` : ''}
           ${isErr ? `<span class="tag err font-mono">exit ${t.exitCode ?? 1}</span>` : ''}
         </span>
@@ -968,8 +1499,9 @@ function renderActivityStepRow(t) {
 
 function renderOrcaBlock(blk) {
   if (blk.kind === 'thinking') {
+    const thinkKey = `think:${blk.turnId || blk.ev?.seq || blk.ev?.ts || ''}`;
     return `
-      <details class="orca-think">
+      <details class="orca-think" data-details-key="${esc(thinkKey)}">
         <summary>
           <span class="orca-tool-left">${SVG_CHEVRON}<span>Thought process</span></span>
           <span class="font-mono subtle" style="font-size:10.5px;">${blk.text.length} chars</span>
@@ -986,6 +1518,7 @@ function renderOrcaBlock(blk) {
     const edits = items.filter((t) => t.toolKind === 'edit').length;
     const shells = items.filter((t) => t.toolKind === 'shell').length;
     const totalMs = items.reduce((acc, t) => acc + (t.durationMs || 0), 0);
+    const runKey = `run:${items[0]?.toolCallId || items[0]?.ev?.seq || items.length}`;
 
     // If only 1-2 steps, render directly on the quiet vertical rail without an extra wrapper
     if (items.length <= 2) {
@@ -1001,7 +1534,7 @@ function renderOrcaBlock(blk) {
 
     return `
       <div class="ag-activity">
-        <details class="ag-summary-toggle" ${running ? 'open' : ''}>
+        <details class="ag-summary-toggle" data-details-key="${esc(runKey)}" ${running ? 'open' : ''}>
           <summary>
             <span class="orca-tool-left">
               ${running ? '<span class="spinner"></span>' : SVG_CHEVRON}
@@ -1152,7 +1685,7 @@ function renderInteractiveDiffFile(file, taskId) {
     .join('');
 
   return `
-    <div class="diff-file-block" id="diff-file-${esc(file.path.replace(/[^a-z0-9]/gi, '-'))}">
+    <div class="diff-file-block" id="${esc(diffAnchorId(file.path))}">
       <div class="diff-file-head font-mono">
         <span>${esc(file.path)}</span>
         <span><span class="diff-add">+${file.additions}</span> <span class="diff-del">-${file.deletions}</span></span>
@@ -1382,7 +1915,7 @@ function renderTaskSessionPage() {
             ${diffFiles
               .map(
                 (f) => `
-              <button class="diff-file-chip font-mono" data-jump-diff="diff-file-${esc(f.path.replace(/[^a-z0-9]/gi, '-'))}" type="button">
+              <button class="diff-file-chip font-mono" data-jump-diff="${esc(diffAnchorId(f.path))}" type="button">
                 <span>${esc(f.path.split('/').pop())}</span>
                 <span class="diff-add">+${f.additions}</span>
                 ${f.deletions ? `<span class="diff-del">-${f.deletions}</span>` : ''}
@@ -1416,8 +1949,8 @@ function renderTaskSessionPage() {
             ? '<div class="muted" style="font-size:12px;">No shell commands run yet.</div>'
             : shellRuns
                 .map(
-                  (r) => `
-              <details class="orca-tool">
+                  (r, idx) => `
+              <details class="orca-tool" data-details-key="${esc(`shell:${idx}:${r.cmd}`)}">
                 <summary>
                   <span class="orca-tool-left">${SVG_TERM}<span class="font-mono orca-tool-label">${esc(r.cmd)}</span></span>
                   <span class="tag ${r.status === 'error' ? 'err' : 'ok'} font-mono">exit ${r.exitCode}</span>
@@ -1475,13 +2008,15 @@ function renderTaskSessionPage() {
   const railTasks = ui.data.tasks || [];
   const activeAgentLabel = task.activeAgent || activeStageSpec?.agentBench?.[0]?.id || 'agy';
   const activeModelLabel = task.activeModel || activeStageSpec?.agentBench?.[0]?.model || activeComposerModel || 'default';
+  const createdPr = ui.taskCreatedPrs[task.id] || (task.prUrl ? { prUrl: task.prUrl, prNumber: task.prNumber, branch: task.worktreeBranch } : null);
+  const safePrHref = createdPr?.prUrl ? safeExternalUrl(createdPr.prUrl) : '';
 
   return `
     <div class="full-page">
       <div class="sub-topbar">
         <div class="row wrap" style="min-width:0;">
           <button class="btn ghost" data-go-home type="button">${SVG_BACK}<span>Board</span></button>
-          <button class="icon-btn" data-action="toggle-session-rail" type="button" title="Toggle task list sidebar">${SVG_RAIL}</button>
+          <button class="icon-btn" data-action="toggle-session-rail" type="button" title="Toggle task list sidebar" aria-label="Toggle task list sidebar">${SVG_RAIL}</button>
           <span class="sep">/</span>
           <span class="font-mono subtle">${esc(task.id)}</span>
           <h1>${esc(task.title)}</h1>
@@ -1494,6 +2029,11 @@ function renderTaskSessionPage() {
           ${task.worktreeBranch ? `<span class="tag font-mono">${SVG_BRANCH} ${esc(task.worktreeBranch)}</span>` : ''}
         </div>
         <div class="row wrap">
+          ${
+            task.worktreeBranch
+              ? `<button class="btn" data-action="open-create-pr" data-task="${esc(task.id)}" type="button">Create GitHub PR</button>`
+              : ''
+          }
           <button
             class="btn ${ui.inspectorOpen && ui.taskSideTab === 'diff' ? 'is-active' : ''}"
             data-toggle-inspector="diff"
@@ -1555,6 +2095,16 @@ function renderTaskSessionPage() {
         <section class="session-main">
           <div class="session-stream" id="session-stream">
             <div class="chat-canvas">
+              ${
+                safePrHref
+                  ? `<div class="pr-banner"><span>GitHub PR ${createdPr.prNumber ? `#${esc(createdPr.prNumber)}` : ''} created${createdPr.branch ? ` from <span class="font-mono">${esc(createdPr.branch)}</span>` : ''}</span><a href="${esc(safePrHref)}" target="_blank" rel="noopener noreferrer">View Pull Request →</a></div>`
+                  : ''
+              }
+              ${
+                ui.taskEventsTruncated > 0
+                  ? `<div class="events-cap-notice font-mono">Showing latest ${ui.taskEvents.length} of ${ui.taskEventsTotalCount} events (${ui.taskEventsTruncated} older events hidden for performance)</div>`
+                  : ''
+              }
               ${escalationsHtml}
               ${tasteStrip}
               ${accordionsHtml || '<div class="empty-cell">No messages yet. Type below to prompt or steer this agent in its isolated git worktree.</div>'}
@@ -1636,6 +2186,96 @@ function renderTaskSessionPage() {
 
 let wfAutosaveTimer = null;
 let wfSaveInFlight = false;
+let wfEditRevision = 0;
+let wfSavedRevision = 0;
+let wfSaveQueued = false;
+
+window.addEventListener('beforeunload', (e) => {
+  if (ui.wfDraft?.dirty) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function confirmLeaveWorkflowIfDirty() {
+  if (ui.page.kind !== 'stage' || !ui.wfDraft?.dirty) return true;
+  const saved = await saveWorkflowDraftNow({ silent: true });
+  if (saved && !ui.wfDraft?.dirty) return true;
+  const errs = getWorkflowValidationErrors(ui.wfDraft.config);
+  const reason =
+    errs.length > 0
+      ? `The workflow has ${errs.length} graph validation issue${errs.length === 1 ? '' : 's'} blocking auto-save:\n${errs.map((e) => `• [${e.code}] ${e.message}`).join('\n')}`
+      : 'Your latest workflow changes could not be saved to the daemon.';
+  return showConfirmDialog({
+    title: 'Discard Unsaved Workflow Changes?',
+    message: `${reason}\n\nDiscard these changes and leave Workflow Studio?`,
+    confirmLabel: 'Discard & Leave',
+    danger: true,
+  });
+}
+
+function getWorkflowValidationErrors(rawCfg) {
+  const errs = [...validateDraftGraph(rawCfg)];
+  for (const s of rawCfg.stages || []) {
+    if (!s.enabled) continue;
+    const loops = Number(s.maxLoops);
+    if (!Number.isFinite(loops) || loops < 1 || loops > 5) {
+      errs.push({
+        code: 'INVALID_MAX_LOOPS',
+        message: `Stage "${s.name || s.id}" maxLoops must be between 1 and 5.`,
+      });
+    }
+    const tokens = Number(s.maxTokens);
+    if (!Number.isFinite(tokens) || tokens < 1000) {
+      errs.push({
+        code: 'INVALID_MAX_TOKENS',
+        message: `Stage "${s.name || s.id}" token cap must be at least 1000.`,
+      });
+    }
+  }
+  return errs;
+}
+
+function updateWorkflowValidationUi() {
+  if (ui.page.kind !== 'stage' || !ui.wfDraft) return [];
+  const cfg = ui.wfDraft.config;
+  const validationErrors = getWorkflowValidationErrors(cfg);
+  const isValid = validationErrors.length === 0;
+
+  const validityTag = document.getElementById('wf-validity-tag');
+  if (validityTag) {
+    validityTag.className = `tag ${isValid ? 'ok' : 'err'} font-mono`;
+    validityTag.textContent = isValid
+      ? '✓ Graph Valid'
+      : `${validationErrors.length} Graph Issue${validationErrors.length === 1 ? '' : 's'}`;
+  }
+
+  const saveBtn = document.querySelector('[data-wf-action="save-workflow"]');
+  if (saveBtn) {
+    saveBtn.disabled = !isValid;
+  }
+
+  const subTopbar = document.querySelector('.full-page > .sub-topbar');
+  let banner = document.querySelector('.wf-validation-banner');
+  if (!isValid) {
+    const html = validationErrors.map((e) => `<span>[${esc(e.code)}] ${esc(e.message)}</span>`).join('');
+    if (!banner && subTopbar) {
+      banner = document.createElement('div');
+      banner.className = 'wf-validation-banner font-mono';
+      subTopbar.insertAdjacentElement('afterend', banner);
+    }
+    if (banner) banner.innerHTML = html;
+    if (ui.wfDraft.dirty) {
+      updateWorkflowStatusBadge(`v${ui.wfDraft.versionNum} · blocked (${validationErrors.length} issue${validationErrors.length === 1 ? '' : 's'})`);
+    }
+  } else {
+    if (banner) banner.remove();
+    if (ui.wfDraft.dirty && !wfSaveInFlight) {
+      updateWorkflowStatusBadge(`v${ui.wfDraft.versionNum} · unsaved`);
+    }
+  }
+  return validationErrors;
+}
 
 function sanitizeWorkflowConfigForSave(rawCfg) {
   const cfg = structuredClone(rawCfg);
@@ -1671,19 +2311,27 @@ async function saveWorkflowDraftNow({ silent = false } = {}) {
     clearTimeout(wfAutosaveTimer);
     wfAutosaveTimer = null;
   }
-  if (!ui.wfDraft || wfSaveInFlight) return false;
-
-  const draft = ui.wfDraft;
-  const projectId = draft.projectId;
-  const sanitized = sanitizeWorkflowConfigForSave(draft.config);
-  const errs = validateDraftGraph(sanitized);
-  if (errs.length > 0) {
-    if (!silent) toast(errs.map((e) => `[${e.code}] ${e.message}`).join('; '), 'warn');
+  if (!ui.wfDraft) return false;
+  if (wfSaveInFlight) {
+    wfSaveQueued = true;
     return false;
   }
 
+  const draft = ui.wfDraft;
+  const projectId = draft.projectId;
+  const revisionAtStart = wfEditRevision;
+  const errs = getWorkflowValidationErrors(draft.config);
+  if (errs.length > 0) {
+    updateWorkflowStatusBadge(`v${draft.versionNum} · blocked (${errs.length} issue${errs.length === 1 ? '' : 's'})`);
+    updateWorkflowValidationUi();
+    if (!silent) toast(errs.map((e) => `[${e.code}] ${e.message}`).join('; '), 'warn');
+    return false;
+  }
+  const sanitized = sanitizeWorkflowConfigForSave(draft.config);
+
   wfSaveInFlight = true;
   updateWorkflowStatusBadge(`v${draft.versionNum} · saving…`);
+  let succeeded = false;
   try {
     const changeSummary = `Updated visual workflow (${sanitized.stages.length} stages, ${sanitized.edges.length} edges)`;
     const res = await api(`/api/pipeline/${encodeURIComponent(projectId)}`, {
@@ -1698,12 +2346,19 @@ async function saveWorkflowDraftNow({ silent = false } = {}) {
         config: res.config || sanitized,
       };
     }
+    wfSavedRevision = revisionAtStart;
     if (ui.wfDraft && ui.wfDraft.projectId === projectId) {
       ui.wfDraft.versionNum = res.versionNum;
-      ui.wfDraft.dirty = false;
+      if (revisionAtStart === wfEditRevision) {
+        ui.wfDraft.dirty = false;
+        updateWorkflowStatusBadge(`v${res.versionNum} · saved`);
+      } else {
+        ui.wfDraft.dirty = true;
+        updateWorkflowStatusBadge(`v${res.versionNum} · unsaved`);
+      }
     }
-    updateWorkflowStatusBadge(`v${res.versionNum} · saved`);
     if (!silent) toast(`Saved workflow v${res.versionNum}`);
+    succeeded = true;
     return true;
   } catch (err) {
     updateWorkflowStatusBadge(`v${draft.versionNum} · save failed`);
@@ -1711,13 +2366,20 @@ async function saveWorkflowDraftNow({ silent = false } = {}) {
     return false;
   } finally {
     wfSaveInFlight = false;
+    if (wfSaveQueued && ui.wfDraft?.dirty) {
+      wfSaveQueued = false;
+      void saveWorkflowDraftNow({ silent: true });
+    } else if (succeeded && ui.wfDraft?.dirty && wfSavedRevision < wfEditRevision) {
+      void saveWorkflowDraftNow({ silent: true });
+    }
   }
 }
 
 function markWorkflowDirty() {
   if (!ui.wfDraft) return;
+  wfEditRevision += 1;
   ui.wfDraft.dirty = true;
-  updateWorkflowStatusBadge(`v${ui.wfDraft.versionNum} · unsaved`);
+  updateWorkflowValidationUi();
   if (wfAutosaveTimer) clearTimeout(wfAutosaveTimer);
   wfAutosaveTimer = setTimeout(() => {
     wfAutosaveTimer = null;
@@ -1754,7 +2416,7 @@ function renderWorkflowStudioPage() {
   }
 
   const cfg = draft.config;
-  const validationErrors = validateDraftGraph(cfg);
+  const validationErrors = getWorkflowValidationErrors(cfg);
   const isValid = validationErrors.length === 0;
   const models = ui.data.availableModels || [];
   const projects = ui.data.projects || [];
@@ -2062,8 +2724,8 @@ function renderWorkflowStudioPage() {
           <select id="wf-project-select" class="composer-select font-mono" title="Select project workflow">
             ${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === projectId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
           </select>
-          <span class="tag font-mono" id="wf-version-tag">v${pipeEntry.versionNum}${draft.dirty ? ' · unsaved' : ''}</span>
-          <span class="tag ${isValid ? 'ok' : 'err'} font-mono">${isValid ? '✓ Graph Valid' : `${validationErrors.length} Graph Issue${validationErrors.length === 1 ? '' : 's'}`}</span>
+          <span class="tag font-mono" id="wf-version-tag">v${pipeEntry.versionNum}${draft.dirty ? (isValid ? ' · unsaved' : ` · blocked (${validationErrors.length} issue${validationErrors.length === 1 ? '' : 's'})`) : ''}</span>
+          <span class="tag ${isValid ? 'ok' : 'err'} font-mono" id="wf-validity-tag">${isValid ? '✓ Graph Valid' : `${validationErrors.length} Graph Issue${validationErrors.length === 1 ? '' : 's'}`}</span>
         </div>
 
         <div class="row wrap">
@@ -2097,7 +2759,7 @@ function renderWorkflowStudioPage() {
         <aside class="wf-inspector ${ui.wfCanvas.inspectorOpen ? '' : 'is-closed'}" aria-label="Stage & Edge Inspector">
           <div class="wf-inspector-head">
             <strong style="font-size:12px;">${esc(inspectorTitle)}</strong>
-            <button class="icon-btn" data-wf-action="toggle-inspector" type="button" title="Close inspector">${SVG_CLOSE}</button>
+            <button class="icon-btn" data-wf-action="toggle-inspector" type="button" title="Close inspector" aria-label="Close inspector">${SVG_CLOSE}</button>
           </div>
           <div class="wf-inspector-body">${inspectorHtml}</div>
         </aside>
@@ -2177,6 +2839,367 @@ function mountActiveWorkflowCanvas() {
    PAGE 4: DEDICATED GLOBAL SETTINGS PAGE
    ============================================================================ */
 
+function getGithubStatusBadge(gh) {
+  if (!gh || !gh.configured) return { tone: '', text: 'Not configured' };
+  const mode = String(gh.authMode || '').toLowerCase();
+  if (mode.includes('gh')) return { tone: 'ok', text: 'Connected via gh CLI' };
+  if (gh.hasToken || mode.includes('env') || mode.includes('token')) return { tone: 'ok', text: 'Connected via env token' };
+  return { tone: 'ok', text: `Connected (${gh.authMode})` };
+}
+
+function getJiraStatusBadge(jira) {
+  if (!jira || !jira.configured) return { tone: '', text: 'Not configured' };
+  if (jira.hasToken) return { tone: 'ok', text: 'Connected via env token' };
+  return { tone: 'ok', text: 'Connected' };
+}
+
+function renderIntegrationsTab() {
+  const gh = ui.integrations?.github || {};
+  const jira = ui.integrations?.jira || {};
+  const ghBadge = getGithubStatusBadge(gh);
+  const jiraBadge = getJiraStatusBadge(jira);
+  const projects = ui.data?.projects || [];
+  const targetProjectId = ui.importTargetProjectId || ui.activeProjectId || projects[0]?.id || '';
+
+  return `
+    ${
+      ui.integrationsError
+        ? `<div class="inline-notice" style="background:var(--err-bg);color:var(--err);"><span>Failed to load integrations: ${esc(ui.integrationsError)}</span><button class="btn" style="height:22px;font-size:11px;" data-action="refresh-integrations" type="button">Retry</button></div>`
+        : ''
+    }
+    <section class="settings-section">
+      <div class="row-between">
+        <div class="row wrap">
+          <h2>GitHub Integration</h2>
+          <span class="tag ${ghBadge.tone} font-mono">${esc(ghBadge.text)}</span>
+        </div>
+        <button class="btn ghost" style="height:24px;" data-action="refresh-integrations" type="button">${ui.integrationsLoading ? 'Refreshing…' : 'Refresh Status'}</button>
+      </div>
+      <p class="integration-note">Credentials are read only from environment variables (e.g. <code>GITHUB_TOKEN</code>) or an existing <code>gh auth login</code> session. Facto never stores plaintext tokens.</p>
+      ${gh.lastError ? `<div class="modal-error font-mono">${esc(gh.lastError)}</div>` : ''}
+
+      <form id="github-integration-form" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="field-2">
+          <label class="field">
+            <span>Default Repository (owner/repo)</span>
+            <input type="text" name="defaultRepo" class="font-mono" value="${esc(gh.defaultRepo || '')}" placeholder="octocat/hello-world" />
+          </label>
+          <label class="field">
+            <span>Base Branch</span>
+            <input type="text" name="baseBranch" class="font-mono" value="${esc(gh.baseBranch || 'main')}" placeholder="main" />
+          </label>
+        </div>
+        <div class="field-2">
+          <label class="field">
+            <span>Token Env Var Name</span>
+            <input type="text" name="tokenEnvVar" class="font-mono" value="${esc(gh.tokenEnvVar || 'GITHUB_TOKEN')}" placeholder="GITHUB_TOKEN" />
+          </label>
+          <label class="field" style="justify-content:flex-end;">
+            <label class="checkbox-row" style="height:30px;">
+              <input type="checkbox" name="autoPushOnMerge" ${gh.autoPushOnMerge ? 'checked' : ''} />
+              <span>Auto-push branch on merge</span>
+            </label>
+          </label>
+        </div>
+        <div class="row wrap" style="gap:6px;">
+          <button class="btn primary" type="submit">Save Config</button>
+          <button class="btn" data-action="refresh-github-issues" type="button">${ui.githubIssuesLoading ? 'Loading…' : 'Refresh Issues'}</button>
+          <button class="btn" data-action="refresh-github-prs" type="button">${ui.githubPrsLoading ? 'Loading…' : 'List Open PRs'}</button>
+          ${
+            projects.length > 1
+              ? `<select id="integration-target-project" class="composer-select font-mono" style="margin-left:auto;" title="Target project for imported tasks">${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === targetProjectId ? 'selected' : ''}>Import to: ${esc(p.name)}</option>`).join('')}</select>`
+              : ''
+          }
+        </div>
+      </form>
+
+      ${ui.githubIssuesError ? `<div class="modal-error font-mono">${esc(ui.githubIssuesError)}</div>` : ''}
+      ${
+        ui.githubIssues.length > 0
+          ? `
+        <div>
+          <div class="subtle font-mono" style="font-size:11px;margin-bottom:4px;">Open Issues (${ui.githubIssues.length})</div>
+          <div class="integration-list">
+            ${ui.githubIssues
+              .map((iss) => {
+                const safeUrl = safeExternalUrl(iss.url);
+                return `
+                  <div class="integration-item">
+                    <div style="flex:1;min-width:220px;">
+                      <div class="row wrap" style="gap:5px;">
+                        <span class="font-mono subtle">#${esc(iss.number)}</span>
+                        <span class="integration-item-title">${esc(iss.title)}</span>
+                        ${(iss.labels || []).slice(0, 4).map((l) => `<span class="tag font-mono">${esc(typeof l === 'string' ? l : l.name)}</span>`).join('')}
+                        ${safeUrl ? `<a class="integration-link font-mono" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">view ↗</a>` : ''}
+                      </div>
+                    </div>
+                    <button class="btn" data-import-gh-issue="${esc(iss.number)}" data-import-gh-repo="${esc(ui.githubIssuesRepo || gh.defaultRepo || '')}" ${projects.length === 0 ? 'disabled' : ''} type="button">Import as Task</button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      ${ui.githubPrsError ? `<div class="modal-error font-mono">${esc(ui.githubPrsError)}</div>` : ''}
+      ${
+        ui.githubPrs.length > 0
+          ? `
+        <div>
+          <div class="subtle font-mono" style="font-size:11px;margin-bottom:4px;">Open Pull Requests (${ui.githubPrs.length})</div>
+          <div class="integration-list">
+            ${ui.githubPrs
+              .map((pr) => {
+                const safeUrl = safeExternalUrl(pr.url);
+                return `
+                  <div class="integration-item">
+                    <div style="flex:1;min-width:220px;">
+                      <div class="row wrap" style="gap:5px;">
+                        <span class="font-mono subtle">#${esc(pr.number)}</span>
+                        <span class="integration-item-title">${esc(pr.title)}</span>
+                        ${pr.isDraft ? '<span class="tag">draft</span>' : '<span class="tag ok">ready</span>'}
+                        <span class="tag font-mono">${esc(pr.headRefName)} → ${esc(pr.baseRefName)}</span>
+                      </div>
+                    </div>
+                    ${safeUrl ? `<a class="btn ghost" style="height:24px;font-size:11.5px;" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">Open PR ↗</a>` : ''}
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </section>
+
+    <section class="settings-section">
+      <div class="row wrap">
+        <h2>Jira Integration</h2>
+        <span class="tag ${jiraBadge.tone} font-mono">${esc(jiraBadge.text)}</span>
+      </div>
+      <p class="integration-note">API token is read only from an environment variable (e.g. <code>JIRA_API_TOKEN</code>). Facto never stores plaintext tokens.</p>
+      ${jira.lastError ? `<div class="modal-error font-mono">${esc(jira.lastError)}</div>` : ''}
+
+      <form id="jira-integration-form" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="field-2">
+          <label class="field">
+            <span>Jira Base URL</span>
+            <input type="url" name="baseUrl" class="font-mono" value="${esc(jira.baseUrl || '')}" placeholder="https://your-org.atlassian.net" />
+          </label>
+          <label class="field">
+            <span>Account Email</span>
+            <input type="email" name="email" value="${esc(jira.email || '')}" placeholder="dev@company.com" />
+          </label>
+        </div>
+        <div class="field-2">
+          <label class="field">
+            <span>Project Key</span>
+            <input type="text" name="projectKey" class="font-mono" value="${esc(jira.projectKey || '')}" placeholder="ENG" />
+          </label>
+          <label class="field">
+            <span>Token Env Var Name</span>
+            <input type="text" name="tokenEnvVar" class="font-mono" value="${esc(jira.tokenEnvVar || 'JIRA_API_TOKEN')}" placeholder="JIRA_API_TOKEN" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Default JQL Query</span>
+          <input type="text" name="jql" class="font-mono" value="${esc(jira.jql || '')}" placeholder="project = ENG AND status != Done ORDER BY updated DESC" />
+        </label>
+        <div class="row wrap" style="gap:6px;">
+          <button class="btn primary" type="submit">Save Config</button>
+          <button class="btn" data-action="refresh-jira-issues" type="button">${ui.jiraIssuesLoading ? 'Loading…' : 'Refresh Issues'}</button>
+        </div>
+      </form>
+
+      ${ui.jiraIssuesError ? `<div class="modal-error font-mono">${esc(ui.jiraIssuesError)}</div>` : ''}
+      ${
+        ui.jiraIssues.length > 0
+          ? `
+        <div>
+          <div class="subtle font-mono" style="font-size:11px;margin-bottom:4px;">Jira Issues (${ui.jiraIssues.length})</div>
+          <div class="integration-list">
+            ${ui.jiraIssues
+              .map((iss) => {
+                const safeUrl = safeExternalUrl(iss.url);
+                return `
+                  <div class="integration-item">
+                    <div style="flex:1;min-width:220px;">
+                      <div class="row wrap" style="gap:5px;">
+                        <span class="tag font-mono">${esc(iss.key)}</span>
+                        <span class="integration-item-title">${esc(iss.summary)}</span>
+                        ${iss.status ? `<span class="tag">${esc(iss.status)}</span>` : ''}
+                        ${iss.priority ? `<span class="tag font-mono">${esc(iss.priority)}</span>` : ''}
+                        ${iss.issueType ? `<span class="tag font-mono">${esc(iss.issueType)}</span>` : ''}
+                        ${safeUrl ? `<a class="integration-link font-mono" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">view ↗</a>` : ''}
+                      </div>
+                    </div>
+                    <button class="btn" data-import-jira-issue="${esc(iss.key)}" ${projects.length === 0 ? 'disabled' : ''} type="button">Import as Task</button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </section>
+  `;
+}
+
+function renderImportIssueModalBody() {
+  const bodyEl = document.getElementById('import-issue-body');
+  if (!bodyEl) return;
+  const projects = ui.data?.projects || [];
+  const targetProjectId = ui.importTargetProjectId || ui.activeProjectId || projects[0]?.id || '';
+  const gh = ui.integrations?.github || {};
+  const jira = ui.integrations?.jira || {};
+
+  const projectPicker =
+    projects.length === 0
+      ? '<div class="modal-error">Add a local git repository first before importing issues as tasks.</div>'
+      : `
+        <label class="field">
+          <span>Target Repository / Project</span>
+          <select id="import-modal-project">
+            ${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === targetProjectId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+          </select>
+        </label>
+      `;
+
+  let listHtml = '';
+  if (ui.importModalTab === 'github') {
+    listHtml = `
+      <div class="row" style="gap:6px;">
+        <input type="text" id="import-gh-repo-input" class="font-mono" value="${esc(ui.githubIssuesRepo || gh.defaultRepo || '')}" placeholder="owner/repo (optional if default set)" />
+        <button class="btn" data-action="refresh-github-issues-modal" type="button">${ui.githubIssuesLoading ? 'Loading…' : 'Load'}</button>
+      </div>
+      ${ui.githubIssuesError ? `<div class="modal-error font-mono">${esc(ui.githubIssuesError)}</div>` : ''}
+      ${
+        !gh.configured && !ui.githubIssues.length
+          ? `<div class="muted" style="font-size:12px;">GitHub is not configured yet. <button class="btn ghost" style="height:22px;padding:0 5px;" data-action="go-integrations-from-modal" type="button">Open Settings → Integrations</button></div>`
+          : ''
+      }
+      <div class="integration-list">
+        ${
+          ui.githubIssues.length === 0 && !ui.githubIssuesLoading
+            ? '<div class="empty-cell" style="padding:12px 0;">No open GitHub issues loaded yet. Click Load to fetch issues.</div>'
+            : ui.githubIssues
+                .map(
+                  (iss) => `
+                <div class="integration-item">
+                  <div style="flex:1;min-width:200px;">
+                    <div class="row wrap" style="gap:5px;">
+                      <span class="font-mono subtle">#${esc(iss.number)}</span>
+                      <span class="integration-item-title">${esc(iss.title)}</span>
+                    </div>
+                  </div>
+                  <button class="btn primary" data-import-gh-issue="${esc(iss.number)}" data-import-gh-repo="${esc(ui.githubIssuesRepo || gh.defaultRepo || '')}" ${projects.length === 0 ? 'disabled' : ''} type="button">Import</button>
+                </div>
+              `,
+                )
+                .join('')
+        }
+      </div>
+    `;
+  } else {
+    listHtml = `
+      <div class="row" style="gap:6px;">
+        <input type="text" id="import-jira-jql-input" class="font-mono" value="${esc(jira.jql || '')}" placeholder="JQL query (optional if default set)" />
+        <button class="btn" data-action="refresh-jira-issues-modal" type="button">${ui.jiraIssuesLoading ? 'Loading…' : 'Load'}</button>
+      </div>
+      ${ui.jiraIssuesError ? `<div class="modal-error font-mono">${esc(ui.jiraIssuesError)}</div>` : ''}
+      ${
+        !jira.configured && !ui.jiraIssues.length
+          ? `<div class="muted" style="font-size:12px;">Jira is not configured yet. <button class="btn ghost" style="height:22px;padding:0 5px;" data-action="go-integrations-from-modal" type="button">Open Settings → Integrations</button></div>`
+          : ''
+      }
+      <div class="integration-list">
+        ${
+          ui.jiraIssues.length === 0 && !ui.jiraIssuesLoading
+            ? '<div class="empty-cell" style="padding:12px 0;">No Jira issues loaded yet. Click Load to fetch issues.</div>'
+            : ui.jiraIssues
+                .map(
+                  (iss) => `
+                <div class="integration-item">
+                  <div style="flex:1;min-width:200px;">
+                    <div class="row wrap" style="gap:5px;">
+                      <span class="tag font-mono">${esc(iss.key)}</span>
+                      <span class="integration-item-title">${esc(iss.summary)}</span>
+                      ${iss.status ? `<span class="tag">${esc(iss.status)}</span>` : ''}
+                    </div>
+                  </div>
+                  <button class="btn primary" data-import-jira-issue="${esc(iss.key)}" ${projects.length === 0 ? 'disabled' : ''} type="button">Import</button>
+                </div>
+              `,
+                )
+                .join('')
+        }
+      </div>
+    `;
+  }
+
+  bodyEl.innerHTML = `
+    <div class="import-tabs">
+      <button class="chip-toggle ${ui.importModalTab === 'github' ? 'is-on' : ''}" data-import-tab="github" type="button">GitHub Issues</button>
+      <button class="chip-toggle ${ui.importModalTab === 'jira' ? 'is-on' : ''}" data-import-tab="jira" type="button">Jira Issues</button>
+    </div>
+    ${projectPicker}
+    ${listHtml}
+  `;
+}
+
+function openImportIssueModal() {
+  ui.importTargetProjectId = ui.activeProjectId || ui.data?.projects?.[0]?.id || null;
+  document.getElementById('import-issue-modal')?.classList.remove('hidden');
+  renderImportIssueModalBody();
+  if (!ui.integrations) {
+    void loadIntegrations({ silent: true }).then(() => {
+      if (ui.importModalTab === 'github' && ui.integrations?.github?.configured && ui.githubIssues.length === 0) {
+        void fetchGithubIssues();
+      }
+      if (ui.importModalTab === 'jira' && ui.integrations?.jira?.configured && ui.jiraIssues.length === 0) {
+        void fetchJiraIssues();
+      }
+    });
+  } else {
+    if (ui.importModalTab === 'github' && ui.integrations?.github?.configured && ui.githubIssues.length === 0) {
+      void fetchGithubIssues();
+    }
+    if (ui.importModalTab === 'jira' && ui.integrations?.jira?.configured && ui.jiraIssues.length === 0) {
+      void fetchJiraIssues();
+    }
+  }
+}
+
+function openCreatePrModal(taskId) {
+  const task = ui.data?.tasks?.find((t) => t.id === taskId);
+  if (!task) return;
+  const modal = document.getElementById('create-pr-modal');
+  if (!modal) return;
+  document.getElementById('create-pr-task-id').value = task.id;
+  document.getElementById('create-pr-title-input').value = task.title || '';
+  document.getElementById('create-pr-base').value = ui.integrations?.github?.baseBranch || 'main';
+  document.getElementById('create-pr-body').value = task.goal ? `${task.goal}\n\nCreated from Facto task ${task.id} (${task.worktreeBranch || ''}).` : `Created from Facto task ${task.id}.`;
+  document.getElementById('create-pr-draft').checked = false;
+  const errEl = document.getElementById('create-pr-error');
+  if (errEl) errEl.classList.add('hidden');
+  modal.classList.remove('hidden');
+  document.getElementById('create-pr-title-input')?.focus();
+  if (!ui.integrations) {
+    void loadIntegrations({ silent: true }).then(() => {
+      const baseEl = document.getElementById('create-pr-base');
+      if (baseEl && ui.integrations?.github?.baseBranch && !modal.classList.contains('hidden')) {
+        baseEl.value = ui.integrations.github.baseBranch;
+      }
+    });
+  }
+}
+
 function renderSettingsPage() {
   const clis = ui.data.detectedClis || [];
   const models = ui.data.availableModels || [];
@@ -2185,7 +3208,9 @@ function renderSettingsPage() {
   const settings = ui.data.settings || {};
 
   let contentHtml = '';
-  if (ui.settingsTab === 'repos') {
+  if (ui.settingsTab === 'integrations') {
+    contentHtml = renderIntegrationsTab();
+  } else if (ui.settingsTab === 'repos') {
     contentHtml = `
       <section class="settings-section">
         <h2>Connected Local Git Repositories</h2>
@@ -2551,7 +3576,26 @@ function renderSettingsPage() {
       </section>
     `;
   } else {
+    const autoApprove = settings.autoApproveBuildTools !== false;
     contentHtml = `
+      <section class="settings-section">
+        <h2>Execution Permissions</h2>
+        <div class="flat-table-row">
+          <div style="flex:1;min-width:240px;">
+            <div class="row wrap" style="gap:6px;">
+              <strong>Auto-approve build tools (<span class="font-mono">--dangerously-skip-permissions</span>)</strong>
+              <span class="tag warn font-mono">Host exec</span>
+            </div>
+            <div class="subtle" style="font-size:11.5px;margin-top:3px;">When enabled, Build-stage CLI agents execute shell commands and file edits without interactive permission prompts. Disable to require stricter approval handling.</div>
+          </div>
+          <button
+            class="chip-toggle ${autoApprove ? 'is-on' : ''}"
+            data-action="toggle-auto-approve"
+            data-next="${autoApprove ? '0' : '1'}"
+            type="button"
+          >${autoApprove ? 'Enabled' : 'Disabled'}</button>
+        </div>
+      </section>
       <section class="settings-section">
         <h2>Theme</h2>
         <div class="row">
@@ -2579,7 +3623,10 @@ function renderSettingsPage() {
           <span class="sep">/</span>
           <h1>Global Settings</h1>
         </div>
-        <span class="font-mono subtle" style="font-size:11.5px;">Repo Map: ${ui.data.repoMap?.totalFilesIndexed ?? 0} files (~${ui.data.repoMap?.tokenEstimate ?? 0} tok)</span>
+        <div class="row" style="gap:10px;">
+          <span class="font-mono subtle" style="font-size:11.5px;">Repo Map: ${ui.data.repoMap?.totalFilesIndexed ?? 0} files (~${ui.data.repoMap?.tokenEstimate ?? 0} tok)</span>
+          <span class="tag font-mono">${FACTO_VERSION}</span>
+        </div>
       </div>
       <div class="settings-split">
         <nav class="settings-nav" aria-label="Global Settings">
@@ -2587,13 +3634,157 @@ function renderSettingsPage() {
           <button class="nav-item ${ui.settingsTab === 'clis' ? 'is-active' : ''}" data-settings-tab="clis" type="button"><span>CLIs &amp; Usage</span><span class="font-mono subtle">${models.length}</span></button>
           <button class="nav-item ${ui.settingsTab === 'skills' ? 'is-active' : ''}" data-settings-tab="skills" type="button"><span>Skills</span><span class="font-mono subtle">${getSkillCatalog().length}</span></button>
           <button class="nav-item ${ui.settingsTab === 'mcps' ? 'is-active' : ''}" data-settings-tab="mcps" type="button"><span>MCP Connectors</span><span class="font-mono subtle">${getMcpCatalog().length}</span></button>
+          <button class="nav-item ${ui.settingsTab === 'integrations' ? 'is-active' : ''}" data-settings-tab="integrations" type="button"><span>Integrations</span></button>
           <button class="nav-item ${ui.settingsTab === 'memory' ? 'is-active' : ''}" data-settings-tab="memory" type="button"><span>Mega Memory</span><span class="font-mono subtle">${memories.length}</span></button>
-          <button class="nav-item ${ui.settingsTab === 'appearance' ? 'is-active' : ''}" data-settings-tab="appearance" type="button"><span>Theme &amp; Presets</span></button>
+          <button class="nav-item ${ui.settingsTab === 'appearance' ? 'is-active' : ''}" data-settings-tab="appearance" type="button"><span>General &amp; Theme</span></button>
+          <div class="settings-nav-version font-mono">Facto ${FACTO_VERSION}</div>
         </nav>
         <div class="settings-content">${contentHtml}</div>
       </div>
     </div>
   `;
+}
+
+let lastRenderedViewKey = '';
+
+function captureViewSnapshot(root) {
+  const viewKey =
+    ui.page.kind === 'task'
+      ? `task:${ui.page.taskId}`
+      : ui.page.kind === 'stage'
+        ? `stage:${ui.page.projectId || ui.activeProjectId}`
+        : ui.page.kind === 'settings'
+          ? `settings:${ui.settingsTab}`
+          : `workspace:${ui.activeProjectId || ''}`;
+
+  const sameView = viewKey === lastRenderedViewKey;
+  const snap = {
+    viewKey,
+    sameView,
+    focusSelector: null,
+    selStart: null,
+    selEnd: null,
+    scrolls: new Map(),
+    drafts: new Map(),
+    openDetails: new Set(),
+  };
+
+  if (!sameView) return snap;
+
+  // Capture focus + selection
+  const active = document.activeElement;
+  if (active && root.contains(active)) {
+    if (active.id) {
+      snap.focusSelector = `#${escapeCssAttr(active.id)}`;
+    } else if (active.dataset?.draftField) {
+      snap.focusSelector = `[data-draft-field="${escapeCssAttr(active.dataset.draftField)}"]`;
+    } else if (active.dataset?.subName !== undefined) {
+      snap.focusSelector = `[data-sub-name="${escapeCssAttr(active.dataset.subName)}"]`;
+    } else if (active.dataset?.subPrompt !== undefined) {
+      snap.focusSelector = `[data-sub-prompt="${escapeCssAttr(active.dataset.subPrompt)}"]`;
+    } else if (active.dataset?.cmdName !== undefined) {
+      snap.focusSelector = `[data-cmd-name="${escapeCssAttr(active.dataset.cmdName)}"]`;
+    } else if (active.dataset?.cmdVal !== undefined) {
+      snap.focusSelector = `[data-cmd-val="${escapeCssAttr(active.dataset.cmdVal)}"]`;
+    }
+    if (snap.focusSelector && typeof active.selectionStart === 'number') {
+      snap.selStart = active.selectionStart;
+      snap.selEnd = active.selectionEnd;
+    }
+  }
+
+  // Capture draft values for composers & text inputs
+  const draftSelectors = [
+    '#pm-chat-input',
+    '#pm-project-search',
+    '#task-steer-input',
+    '#diff-comment-form textarea[name="text"]',
+    '#ask-pm-test-form input[name="question"]',
+    '#add-repo-form input[name="repoPath"]',
+    '#add-repo-form input[name="name"]',
+  ];
+  for (const sel of draftSelectors) {
+    const el = root.querySelector(sel);
+    if (el && typeof el.value === 'string' && el.value.length > 0) {
+      snap.drafts.set(sel, el.value);
+    }
+  }
+
+  // Capture scroll positions of key scrollable panes
+  const scrollSelectors = [
+    '#pm-chat-feed',
+    '#session-stream',
+    '.side-body',
+    '.settings-content',
+    '.session-rail-list',
+    '.wf-inspector-body',
+    '.board-columns',
+  ];
+  for (const sel of scrollSelectors) {
+    const el = root.querySelector(sel);
+    if (el) {
+      snap.scrolls.set(sel, { top: el.scrollTop, left: el.scrollLeft });
+    }
+  }
+  root.querySelectorAll('.stage-col-list[data-stage-col]').forEach((el) => {
+    const key = `.stage-col-list[data-stage-col="${escapeCssAttr(el.dataset.stageCol)}"]`;
+    snap.scrolls.set(key, { top: el.scrollTop, left: el.scrollLeft });
+  });
+
+  // Capture open <details> keys
+  root.querySelectorAll('details[data-details-key]').forEach((el) => {
+    if (el.open) snap.openDetails.add(el.dataset.detailsKey);
+  });
+
+  return snap;
+}
+
+function restoreViewSnapshot(root, snap) {
+  if (!snap.sameView) {
+    lastRenderedViewKey = snap.viewKey;
+    return;
+  }
+
+  // Restore open <details>
+  if (snap.openDetails.size > 0) {
+    root.querySelectorAll('details[data-details-key]').forEach((el) => {
+      if (snap.openDetails.has(el.dataset.detailsKey)) {
+        el.open = true;
+      }
+    });
+  }
+
+  // Restore drafts
+  for (const [sel, val] of snap.drafts.entries()) {
+    const el = root.querySelector(sel);
+    if (el && !el.disabled && el.value !== val) {
+      el.value = val;
+    }
+  }
+
+  // Restore scroll positions
+  for (const [sel, pos] of snap.scrolls.entries()) {
+    const el = root.querySelector(sel);
+    if (el) {
+      el.scrollTop = pos.top;
+      el.scrollLeft = pos.left;
+    }
+  }
+
+  // Restore focus & caret selection
+  if (snap.focusSelector) {
+    const el = root.querySelector(snap.focusSelector);
+    if (el && typeof el.focus === 'function' && !el.disabled) {
+      try {
+        el.focus({ preventScroll: true });
+        if (snap.selStart !== null && typeof el.setSelectionRange === 'function') {
+          el.setSelectionRange(snap.selStart, snap.selEnd ?? snap.selStart);
+        }
+      } catch {
+        // ignore focus restoration failures
+      }
+    }
+  }
 }
 
 function render() {
@@ -2602,12 +3793,16 @@ function render() {
   const root = document.getElementById('root-view');
   if (!root) return;
 
+  const snap = captureViewSnapshot(root);
+
   if (ui.page.kind === 'task') root.innerHTML = renderTaskSessionPage();
   else if (ui.page.kind === 'stage') {
     root.innerHTML = renderWorkflowStudioPage();
     mountActiveWorkflowCanvas();
   } else if (ui.page.kind === 'settings') root.innerHTML = renderSettingsPage();
   else root.innerHTML = renderWorkspacePage();
+
+  restoreViewSnapshot(root, snap);
 }
 
 /* ============================================================================
@@ -2618,42 +3813,101 @@ document.addEventListener('click', (e) => {
   const t = e.target && typeof e.target.closest === 'function' ? e.target : e.target?.parentElement;
   if (!t) return;
 
+  if (t.closest('#btn-retry-connection') || t.closest('#btn-offline-fallback-retry')) {
+    setOfflineBanner(null);
+    void loadBootstrap().then(() => {
+      connectSse();
+    });
+    return;
+  }
+
+  if (t.closest('#btn-close-confirm') || t.closest('#btn-cancel-confirm') || t.id === 'confirm-modal') {
+    closeConfirmDialog(false);
+    return;
+  }
+
+  if (t.closest('#btn-ok-confirm')) {
+    closeConfirmDialog(true);
+    return;
+  }
+
+  if (t.closest('#btn-close-add-stage') || t.closest('#btn-cancel-add-stage') || t.id === 'add-stage-modal') {
+    document.getElementById('add-stage-modal')?.classList.add('hidden');
+    return;
+  }
+
+  if (t.closest('#btn-close-create-pr') || t.closest('#btn-cancel-create-pr') || t.id === 'create-pr-modal') {
+    document.getElementById('create-pr-modal')?.classList.add('hidden');
+    return;
+  }
+
+  if (t.closest('#btn-close-import-issue') || t.id === 'import-issue-modal') {
+    document.getElementById('import-issue-modal')?.classList.add('hidden');
+    return;
+  }
+
+  if (t.closest('#btn-new-task-import-issue')) {
+    document.getElementById('new-task-modal')?.classList.add('hidden');
+    openImportIssueModal();
+    return;
+  }
+
   if (t.closest('#btn-toggle-pm')) {
-    if (ui.page.kind !== 'workspace') {
-      ui.page = { kind: 'workspace' };
-      ui.pmOpen = true;
-    } else {
-      ui.pmOpen = !ui.pmOpen;
-    }
-    render();
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      if (ui.page.kind !== 'workspace') {
+        ui.page = { kind: 'workspace' };
+        ui.wfDraft = null;
+        ui.pmOpen = true;
+      } else {
+        ui.pmOpen = !ui.pmOpen;
+      }
+      render();
+    });
     return;
   }
 
   if (t.closest('#btn-home') || t.closest('[data-go-home]')) {
-    ui.page = { kind: 'workspace' };
-    ui.wfDraft = null;
-    ui.tasteProposal = null;
-    render();
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'workspace' };
+      ui.wfDraft = null;
+      ui.tasteProposal = null;
+      render();
+    });
     return;
   }
 
   if (t.closest('#btn-needs-filter')) {
-    ui.page = { kind: 'workspace' };
-    ui.onlyNeedsYou = !ui.onlyNeedsYou;
-    render();
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'workspace' };
+      ui.wfDraft = null;
+      ui.onlyNeedsYou = !ui.onlyNeedsYou;
+      render();
+    });
     return;
   }
 
   if (t.closest('#btn-open-settings')) {
-    ui.page = { kind: 'settings' };
-    render();
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'settings' };
+      if (ui.settingsTab === 'integrations' && !ui.integrations) {
+        void loadIntegrations();
+      }
+      render();
+    });
     return;
   }
 
   if (t.closest('#btn-usage-status')) {
-    ui.page = { kind: 'settings' };
-    ui.settingsTab = 'clis';
-    render();
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'settings' };
+      ui.settingsTab = 'clis';
+      render();
+    });
     return;
   }
 
@@ -2662,10 +3916,19 @@ document.addEventListener('click', (e) => {
     const selProj = document.getElementById('new-task-project');
     const selStage = document.getElementById('new-task-stage');
     if (modal && selProj && selStage && ui.data) {
+      if ((ui.data.projects || []).length === 0) {
+        toast('Add a local git repository first', 'warn');
+        ui.showAddRepo = true;
+        ui.page = { kind: 'workspace' };
+        ui.pmOpen = true;
+        render();
+        return;
+      }
       selProj.innerHTML = ui.data.projects
         .map((p) => `<option value="${esc(p.id)}" ${p.id === ui.activeProjectId ? 'selected' : ''}>${esc(p.name)}</option>`)
         .join('');
-      const stages = (ui.data.pipelines[ui.activeProjectId]?.config?.stages || []).filter((s) => s.enabled);
+      const targetProjId = selProj.value || ui.activeProjectId || ui.data.projects[0]?.id;
+      const stages = (ui.data.pipelines[targetProjId]?.config?.stages || []).filter((s) => s.enabled);
       selStage.innerHTML = stages.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
       modal.classList.remove('hidden');
     }
@@ -2693,9 +3956,13 @@ document.addEventListener('click', (e) => {
 
   const openTask = t.closest('[data-open-task]');
   if (openTask) {
-    ui.page = { kind: 'task', taskId: openTask.dataset.openTask };
-    ui.tasteProposal = null;
-    void loadTaskDetail(openTask.dataset.openTask).then(render);
+    const tid = openTask.dataset.openTask;
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'task', taskId: tid };
+      ui.tasteProposal = null;
+      void loadTaskDetail(tid).then(render);
+    });
     return;
   }
 
@@ -2715,7 +3982,70 @@ document.addEventListener('click', (e) => {
   const settingsTab = t.closest('[data-settings-tab]');
   if (settingsTab) {
     ui.settingsTab = settingsTab.dataset.settingsTab;
+    if (ui.settingsTab === 'integrations' && !ui.integrations) {
+      void loadIntegrations();
+    }
     render();
+    return;
+  }
+
+  const importTabBtn = t.closest('[data-import-tab]');
+  if (importTabBtn) {
+    ui.importModalTab = importTabBtn.dataset.importTab;
+    renderImportIssueModalBody();
+    return;
+  }
+
+  const importGhBtn = t.closest('[data-import-gh-issue]');
+  if (importGhBtn) {
+    const issueNumber = Number(importGhBtn.dataset.importGhIssue);
+    const repo = importGhBtn.dataset.importGhRepo || ui.githubIssuesRepo || ui.integrations?.github?.defaultRepo || undefined;
+    const projectId = ui.importTargetProjectId || ui.activeProjectId || ui.data?.projects?.[0]?.id;
+    if (!projectId) {
+      toast('Add a local git repository first', 'warn');
+      return;
+    }
+    importGhBtn.disabled = true;
+    void api('/api/integrations/github/import', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, repo, issueNumber }),
+    })
+      .then((res) => {
+        document.getElementById('import-issue-modal')?.classList.add('hidden');
+        toast(`Imported GitHub #${issueNumber} as task ${res.task.id}`);
+        ui.page = { kind: 'task', taskId: res.task.id };
+        return loadBootstrap();
+      })
+      .catch((err) => {
+        importGhBtn.disabled = false;
+        toast(`Import failed: ${err.message}`, 'warn');
+      });
+    return;
+  }
+
+  const importJiraBtn = t.closest('[data-import-jira-issue]');
+  if (importJiraBtn) {
+    const issueKey = importJiraBtn.dataset.importJiraIssue;
+    const projectId = ui.importTargetProjectId || ui.activeProjectId || ui.data?.projects?.[0]?.id;
+    if (!projectId) {
+      toast('Add a local git repository first', 'warn');
+      return;
+    }
+    importJiraBtn.disabled = true;
+    void api('/api/integrations/jira/import', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, issueKey }),
+    })
+      .then((res) => {
+        document.getElementById('import-issue-modal')?.classList.add('hidden');
+        toast(`Imported Jira ${issueKey} as task ${res.task.id}`);
+        ui.page = { kind: 'task', taskId: res.task.id };
+        return loadBootstrap();
+      })
+      .catch((err) => {
+        importJiraBtn.disabled = false;
+        toast(`Import failed: ${err.message}`, 'warn');
+      });
     return;
   }
 
@@ -2836,73 +4166,51 @@ document.addEventListener('click', (e) => {
       return;
     }
     if (act === 'delete-edge' && ui.wfCanvas.selectedEdgeId) {
-      cfg.edges = cfg.edges.filter((e) => e.id !== ui.wfCanvas.selectedEdgeId);
-      ui.wfCanvas.selectedEdgeId = null;
-      markWorkflowDirty();
-      render();
+      const edgeId = ui.wfCanvas.selectedEdgeId;
+      void showConfirmDialog({
+        title: 'Delete Edge?',
+        message: `Remove routing edge "${edgeId}" from the workflow draft?`,
+        confirmLabel: 'Delete Edge',
+        danger: true,
+      }).then((ok) => {
+        if (!ok || !ui.wfDraft) return;
+        ui.wfDraft.config.edges = ui.wfDraft.config.edges.filter((e) => e.id !== edgeId);
+        ui.wfCanvas.selectedEdgeId = null;
+        markWorkflowDirty();
+        render();
+      });
       return;
     }
     if (act === 'delete-stage' && ui.wfCanvas.selectedStageId && cfg.stages.length > 1) {
       const delId = ui.wfCanvas.selectedStageId;
-      cfg.stages = cfg.stages.filter((s) => s.id !== delId);
-      cfg.edges = cfg.edges.filter((e) => e.fromStageId !== delId && e.toStageId !== delId);
-      if (cfg.entryStageId === delId) cfg.entryStageId = cfg.stages[0].id;
-      ui.wfCanvas.selectedStageId = cfg.stages[0]?.id || null;
-      markWorkflowDirty();
-      render();
+      const delStage = cfg.stages.find((s) => s.id === delId);
+      void showConfirmDialog({
+        title: `Delete Stage "${delStage?.name || delId}"?`,
+        message: 'This will remove the stage and any connected routing edges from the workflow draft.',
+        confirmLabel: 'Delete Stage',
+        danger: true,
+      }).then((ok) => {
+        if (!ok || !ui.wfDraft || ui.wfDraft.config.stages.length <= 1) return;
+        const c = ui.wfDraft.config;
+        c.stages = c.stages.filter((s) => s.id !== delId);
+        c.edges = c.edges.filter((e) => e.fromStageId !== delId && e.toStageId !== delId);
+        if (c.entryStageId === delId) c.entryStageId = c.stages[0].id;
+        ui.wfCanvas.selectedStageId = c.stages[0]?.id || null;
+        markWorkflowDirty();
+        render();
+      });
       return;
     }
     if (act === 'add-stage') {
-      const name = window.prompt('New stage name (e.g., Security Audit, QA UAT, Docs):');
-      if (!name || !name.trim()) return;
-      const id = `custom_${Date.now().toString(36).slice(-4)}`;
-      const anchor = getSelectedWorkflowStage() || cfg.stages[cfg.stages.length - 1];
-      const basePos = anchor?.position || { x: 224, y: 128 };
-      const newStage = {
-        id,
-        name: name.trim(),
-        kind: 'custom',
-        order: cfg.stages.length,
-        enabled: true,
-        executionMode: 'single',
-        agentBench: structuredClone(cfg.stages[0].agentBench),
-        subagents: [],
-        instructions: `Execute ${name.trim()} clearly and report concrete findings.`,
-        skillIds: ['pre-gate'],
-        mcpConnectorIds: ['factory-mcp'],
-        preGateCommands: [],
-        canAskPm: false,
-        sandboxTier: 1,
-        maxLoops: 2,
-        maxTokens: 24000,
-        maxUsd: 0.75,
-        entryGate: { mode: 'auto' },
-        exitGate: { mode: 'always_human' },
-        position: { x: basePos.x + 272, y: basePos.y + 80 },
-      };
-      cfg.stages.push(newStage);
-      // Wire cleanly from anchor stage so the new stage is immediately reachable
-      if (anchor) {
-        cfg.edges.push({
-          id: `e-${anchor.id}-${id}`,
-          fromStageId: anchor.id,
-          toStageId: id,
-          condition: 'on_pass',
-          priority: 1,
-        });
+      const modal = document.getElementById('add-stage-modal');
+      const nameInput = document.getElementById('add-stage-name');
+      const kindSel = document.getElementById('add-stage-kind');
+      if (modal && nameInput) {
+        nameInput.value = '';
+        if (kindSel) kindSel.value = 'custom';
+        modal.classList.remove('hidden');
+        nameInput.focus();
       }
-      cfg.edges.push({
-        id: `e-${id}-complete`,
-        fromStageId: id,
-        toStageId: '__complete__',
-        condition: 'on_pass',
-        priority: 0,
-      });
-      markWorkflowDirty();
-      ui.wfCanvas.selectedStageId = id;
-      ui.wfCanvas.selectedEdgeId = null;
-      ui.wfCanvas.inspectorOpen = true;
-      render();
       return;
     }
     if (act === 'save-workflow') {
@@ -2913,10 +4221,16 @@ document.addEventListener('click', (e) => {
 
   const openSettingsTab = t.closest('[data-open-settings-tab]');
   if (openSettingsTab) {
-    if (ui.wfDraft?.dirty) void saveWorkflowDraftNow({ silent: true });
-    ui.page = { kind: 'settings' };
-    ui.settingsTab = openSettingsTab.dataset.openSettingsTab;
-    render();
+    const targetTab = openSettingsTab.dataset.openSettingsTab;
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) return;
+      ui.page = { kind: 'settings' };
+      ui.settingsTab = targetTab;
+      if (targetTab === 'integrations' && !ui.integrations) {
+        void loadIntegrations();
+      }
+      render();
+    });
     return;
   }
 
@@ -3024,12 +4338,28 @@ document.addEventListener('click', (e) => {
 
   const presetBtn = t.closest('[data-apply-preset]');
   if (presetBtn) {
-    void api(`/api/pipeline/${encodeURIComponent(ui.activeProjectId)}/preset`, {
-      method: 'POST',
-      body: JSON.stringify({ preset: presetBtn.dataset.applyPreset }),
-    }).then(() => {
-      toast('Applied pipeline preset');
-      return loadBootstrap();
+    const preset = presetBtn.dataset.applyPreset;
+    if (!ui.activeProjectId) {
+      toast('Add a local git repository first', 'warn');
+      return;
+    }
+    void showConfirmDialog({
+      title: 'Apply Pipeline Preset?',
+      message: `Replace the active workflow for this repository with the "${preset}" preset? You can undo via snapshot history.`,
+      confirmLabel: 'Apply Preset',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void api(`/api/pipeline/${encodeURIComponent(ui.activeProjectId)}/preset`, {
+        method: 'POST',
+        body: JSON.stringify({ preset }),
+      })
+        .then(() => {
+          ui.wfDraft = null;
+          toast('Applied pipeline preset');
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
     });
     return;
   }
@@ -3050,12 +4380,20 @@ document.addEventListener('click', (e) => {
   const skillDel = t.closest('[data-skill-del]');
   if (skillDel) {
     const id = skillDel.dataset.skillDel;
-    void api(`/api/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })
-      .then(() => {
-        toast('Deleted skill');
-        return loadBootstrap();
-      })
-      .catch((err) => toast(err.message, 'warn'));
+    void showConfirmDialog({
+      title: 'Delete Skill?',
+      message: `Permanently remove skill "${id}" from Facto?`,
+      confirmLabel: 'Delete Skill',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void api(`/api/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        .then(() => {
+          toast('Deleted skill');
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
+    });
     return;
   }
 
@@ -3075,12 +4413,20 @@ document.addEventListener('click', (e) => {
   const mcpDel = t.closest('[data-mcp-del]');
   if (mcpDel) {
     const id = mcpDel.dataset.mcpDel;
-    void api(`/api/mcp-connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
-      .then(() => {
-        toast('Deleted MCP connector');
-        return loadBootstrap();
-      })
-      .catch((err) => toast(err.message, 'warn'));
+    void showConfirmDialog({
+      title: 'Delete MCP Connector?',
+      message: `Permanently remove MCP connector "${id}" from Facto?`,
+      confirmLabel: 'Delete Connector',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void api(`/api/mcp-connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        .then(() => {
+          toast('Deleted MCP connector');
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
+    });
     return;
   }
 
@@ -3095,7 +4441,21 @@ document.addEventListener('click', (e) => {
 
   const delMem = t.closest('[data-del-mem]');
   if (delMem) {
-    void api(`/api/memory/${encodeURIComponent(delMem.dataset.delMem)}`, { method: 'DELETE' }).then(loadBootstrap);
+    const memId = delMem.dataset.delMem;
+    void showConfirmDialog({
+      title: 'Delete Memory Rule?',
+      message: 'Remove this rule from Mega Memory? Agents will no longer receive it.',
+      confirmLabel: 'Delete Rule',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void api(`/api/memory/${encodeURIComponent(memId)}`, { method: 'DELETE' })
+        .then(() => {
+          toast('Deleted memory rule');
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
+    });
     return;
   }
 
@@ -3123,14 +4483,32 @@ document.addEventListener('click', (e) => {
 
   const openFileDiff = t.closest('[data-open-file-diff]');
   if (openFileDiff) {
-    const shortPath = openFileDiff.dataset.openFileDiff || '';
+    const targetPath = (openFileDiff.dataset.openFileDiff || '').replace(/\\/g, '/').trim();
     ui.inspectorOpen = true;
     ui.taskSideTab = 'diff';
     render();
-    const match = (ui.taskLiveDiff?.files || []).find((f) => f.path.endsWith(shortPath));
+    const files = ui.taskLiveDiff?.files || [];
+    const match =
+      files.find((f) => f.path.replace(/\\/g, '/') === targetPath) ||
+      files.find((f) => {
+        const normFile = f.path.replace(/\\/g, '/');
+        return targetPath.endsWith(`/${normFile}`) || normFile.endsWith(`/${targetPath}`);
+      });
     if (match) {
-      document.getElementById(`diff-file-${match.path.replace(/[^a-z0-9]/gi, '-')}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document.getElementById(diffAnchorId(match.path))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (targetPath) {
+      toast(`No diff entry matched ${targetPath}`, 'warn');
     }
+    return;
+  }
+
+  const copyTextBtn = t.closest('[data-copy-text]');
+  if (copyTextBtn) {
+    const text = copyTextBtn.dataset.copyText || '';
+    navigator.clipboard?.writeText(text).then(
+      () => toast('Copied to clipboard'),
+      () => toast('Clipboard unavailable', 'warn'),
+    );
     return;
   }
 
@@ -3161,9 +4539,106 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  // Handle quota resume/cancel BEFORE the data-action early return!
+  const quotaResume = t.closest('[data-quota-resume]');
+  if (quotaResume) {
+    const tid = quotaResume.dataset.quotaResume;
+    void api(`/api/quota/schedules/${encodeURIComponent(tid)}/resume`, { method: 'POST' })
+      .then(() => {
+        toast(`Resumed ${tid} immediately`);
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
+  const quotaCancel = t.closest('[data-quota-cancel]');
+  if (quotaCancel) {
+    const tid = quotaCancel.dataset.quotaCancel;
+    void api(`/api/quota/schedules/${encodeURIComponent(tid)}/cancel`, { method: 'POST' })
+      .then(() => {
+        toast(`Cancelled auto-resume for ${tid}`, 'warn');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
+
   const actionEl = t.closest('[data-action]');
   if (!actionEl) return;
   const action = actionEl.dataset.action;
+
+  if (action === 'onboarding-add-repo') {
+    ui.pmOpen = true;
+    ui.showAddRepo = true;
+    render();
+    document.querySelector('#add-repo-form input[name="repoPath"]')?.focus();
+    return;
+  }
+  if (action === 'open-import-issue') {
+    openImportIssueModal();
+    return;
+  }
+  if (action === 'go-integrations-from-modal') {
+    document.getElementById('import-issue-modal')?.classList.add('hidden');
+    ui.page = { kind: 'settings' };
+    ui.settingsTab = 'integrations';
+    if (!ui.integrations) void loadIntegrations();
+    render();
+    return;
+  }
+  if (action === 'open-create-pr') {
+    openCreatePrModal(actionEl.dataset.task);
+    return;
+  }
+  if (action === 'refresh-integrations') {
+    void loadIntegrations();
+    return;
+  }
+  if (action === 'refresh-github-issues') {
+    const form = document.getElementById('github-integration-form');
+    const repo = form?.querySelector('[name="defaultRepo"]')?.value || '';
+    ui.githubIssuesRepo = repo;
+    void fetchGithubIssues(repo);
+    return;
+  }
+  if (action === 'refresh-github-issues-modal') {
+    const repo = document.getElementById('import-gh-repo-input')?.value || '';
+    ui.githubIssuesRepo = repo;
+    void fetchGithubIssues(repo);
+    return;
+  }
+  if (action === 'refresh-github-prs') {
+    const form = document.getElementById('github-integration-form');
+    const repo = form?.querySelector('[name="defaultRepo"]')?.value || '';
+    ui.githubIssuesRepo = repo;
+    void fetchGithubPrs(repo);
+    return;
+  }
+  if (action === 'refresh-jira-issues') {
+    const form = document.getElementById('jira-integration-form');
+    const jql = form?.querySelector('[name="jql"]')?.value || '';
+    void fetchJiraIssues(jql);
+    return;
+  }
+  if (action === 'refresh-jira-issues-modal') {
+    const jql = document.getElementById('import-jira-jql-input')?.value || '';
+    void fetchJiraIssues(jql);
+    return;
+  }
+  if (action === 'toggle-auto-approve') {
+    const nextVal = actionEl.dataset.next === '1';
+    void api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ autoApproveBuildTools: nextVal }),
+    })
+      .then(() => {
+        toast(nextVal ? 'Auto-approve build tools enabled' : 'Auto-approve build tools disabled', nextVal ? 'warn' : 'ok');
+        return loadBootstrap();
+      })
+      .catch((err) => toast(err.message, 'warn'));
+    return;
+  }
 
   if (action === 'toggle-session-rail') {
     ui.sessionRailOpen = !ui.sessionRailOpen;
@@ -3194,29 +4669,6 @@ document.addEventListener('click', (e) => {
   }
   if (action === 'refresh-diff') {
     void loadTaskDetail(actionEl.dataset.task).then(render);
-    return;
-  }
-  const quotaResume = t.closest('[data-quota-resume]');
-  if (quotaResume) {
-    const tid = quotaResume.dataset.quotaResume;
-    void api(`/api/quota/schedules/${encodeURIComponent(tid)}/resume`, { method: 'POST' })
-      .then(() => {
-        toast(`Resumed ${tid} immediately`);
-        return loadBootstrap();
-      })
-      .catch((err) => toast(err.message, 'warn'));
-    return;
-  }
-
-  const quotaCancel = t.closest('[data-quota-cancel]');
-  if (quotaCancel) {
-    const tid = quotaCancel.dataset.quotaCancel;
-    void api(`/api/quota/schedules/${encodeURIComponent(tid)}/cancel`, { method: 'POST' })
-      .then(() => {
-        toast(`Cancelled auto-resume for ${tid}`, 'warn');
-        return loadBootstrap();
-      })
-      .catch((err) => toast(err.message, 'warn'));
     return;
   }
 
@@ -3268,13 +4720,21 @@ document.addEventListener('click', (e) => {
   }
   if (action === 'delete-task') {
     const taskId = actionEl.dataset.task;
-    void api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' })
-      .then(() => {
-        toast(`Deleted ${taskId} and pruned worktree`);
-        ui.page = { kind: 'workspace' };
-        return loadBootstrap();
-      })
-      .catch((err) => toast(err.message, 'warn'));
+    void showConfirmDialog({
+      title: `Delete Task ${taskId}?`,
+      message: 'This will permanently delete the task record and prune its isolated git worktree.',
+      confirmLabel: 'Delete Task',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' })
+        .then(() => {
+          toast(`Deleted ${taskId} and pruned worktree`);
+          ui.page = { kind: 'workspace' };
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
+    });
     return;
   }
   if (action === 'add-pregate-cmd' && stDraft) {
@@ -3328,8 +4788,173 @@ document.addEventListener('click', (e) => {
 document.addEventListener('submit', (e) => {
   const form = e.target;
 
+  if (form.id === 'pairing-token-form') {
+    e.preventDefault();
+    const token = document.getElementById('pairing-token-input')?.value.trim() || '';
+    if (!token) return;
+    setPairingToken(token);
+    closePairingTokenModal();
+    void loadBootstrap().then(() => {
+      if (!ui.authRequired) {
+        connectSse();
+        toast('Connected to Facto daemon');
+      }
+    });
+    return;
+  }
+
+  if (form.id === 'add-stage-form' && ui.wfDraft) {
+    e.preventDefault();
+    const name = document.getElementById('add-stage-name')?.value.trim() || '';
+    const kind = document.getElementById('add-stage-kind')?.value || 'custom';
+    if (!name) return;
+    const cfg = ui.wfDraft.config;
+    const id = `custom_${Date.now().toString(36).slice(-4)}`;
+    const anchor = getSelectedWorkflowStage() || cfg.stages[cfg.stages.length - 1];
+    const basePos = anchor?.position || { x: 224, y: 128 };
+    const newStage = {
+      id,
+      name,
+      kind,
+      order: cfg.stages.length,
+      enabled: true,
+      executionMode: 'single',
+      agentBench: structuredClone(cfg.stages[0].agentBench),
+      subagents: [],
+      instructions: `Execute ${name} clearly and report concrete findings.`,
+      skillIds: ['pre-gate'],
+      mcpConnectorIds: ['factory-mcp'],
+      preGateCommands: [],
+      canAskPm: false,
+      sandboxTier: 1,
+      maxLoops: 2,
+      maxTokens: 24000,
+      maxUsd: 0.75,
+      entryGate: { mode: 'auto' },
+      exitGate: { mode: 'always_human' },
+      position: { x: basePos.x + 272, y: basePos.y + 80 },
+    };
+    cfg.stages.push(newStage);
+    if (anchor) {
+      cfg.edges.push({
+        id: `e-${anchor.id}-${id}`,
+        fromStageId: anchor.id,
+        toStageId: id,
+        condition: 'on_pass',
+        priority: 1,
+      });
+    }
+    cfg.edges.push({
+      id: `e-${id}-complete`,
+      fromStageId: id,
+      toStageId: '__complete__',
+      condition: 'on_pass',
+      priority: 0,
+    });
+    document.getElementById('add-stage-modal')?.classList.add('hidden');
+    markWorkflowDirty();
+    ui.wfCanvas.selectedStageId = id;
+    ui.wfCanvas.selectedEdgeId = null;
+    ui.wfCanvas.inspectorOpen = true;
+    render();
+    return;
+  }
+
+  if (form.id === 'create-pr-form') {
+    e.preventDefault();
+    const taskId = document.getElementById('create-pr-task-id')?.value || '';
+    const title = document.getElementById('create-pr-title-input')?.value.trim() || '';
+    const baseBranch = document.getElementById('create-pr-base')?.value.trim() || 'main';
+    const body = document.getElementById('create-pr-body')?.value || '';
+    const draft = Boolean(document.getElementById('create-pr-draft')?.checked);
+    const errEl = document.getElementById('create-pr-error');
+    const submitBtn = document.getElementById('btn-submit-create-pr');
+    if (!taskId || !title) return;
+    if (errEl) errEl.classList.add('hidden');
+    if (submitBtn) submitBtn.disabled = true;
+    void api(`/api/integrations/github/tasks/${encodeURIComponent(taskId)}/pr`, {
+      method: 'POST',
+      body: JSON.stringify({ title, body, baseBranch, draft }),
+    })
+      .then((res) => {
+        document.getElementById('create-pr-modal')?.classList.add('hidden');
+        ui.taskCreatedPrs[taskId] = {
+          prUrl: res.prUrl,
+          prNumber: res.prNumber,
+          branch: res.branch,
+        };
+        toast(`Created GitHub PR ${res.prNumber ? `#${res.prNumber}` : ''}`, 'ok', {
+          href: res.prUrl,
+          linkLabel: 'View PR ↗',
+          durationMs: 7000,
+        });
+        render();
+      })
+      .catch((err) => {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+        toast(`PR creation failed: ${err.message}`, 'warn');
+      })
+      .finally(() => {
+        if (submitBtn) submitBtn.disabled = false;
+      });
+    return;
+  }
+
+  if (form.id === 'github-integration-form') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const payload = {
+      defaultRepo: String(fd.get('defaultRepo') || '').trim(),
+      baseBranch: String(fd.get('baseBranch') || 'main').trim() || 'main',
+      tokenEnvVar: String(fd.get('tokenEnvVar') || 'GITHUB_TOKEN').trim() || 'GITHUB_TOKEN',
+      autoPushOnMerge: Boolean(fd.get('autoPushOnMerge')),
+    };
+    void api('/api/integrations/github', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+      .then((updated) => {
+        ui.integrations = { ...(ui.integrations || {}), github: updated };
+        ui.githubIssuesRepo = updated.defaultRepo || '';
+        toast('Saved GitHub integration config');
+        render();
+      })
+      .catch((err) => toast(`GitHub config failed: ${err.message}`, 'warn'));
+    return;
+  }
+
+  if (form.id === 'jira-integration-form') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const payload = {
+      baseUrl: String(fd.get('baseUrl') || '').trim(),
+      email: String(fd.get('email') || '').trim(),
+      projectKey: String(fd.get('projectKey') || '').trim(),
+      jql: String(fd.get('jql') || '').trim(),
+      tokenEnvVar: String(fd.get('tokenEnvVar') || 'JIRA_API_TOKEN').trim() || 'JIRA_API_TOKEN',
+    };
+    void api('/api/integrations/jira', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+      .then((updated) => {
+        ui.integrations = { ...(ui.integrations || {}), jira: updated };
+        toast('Saved Jira integration config');
+        render();
+      })
+      .catch((err) => toast(`Jira config failed: ${err.message}`, 'warn'));
+    return;
+  }
+
   if (form.id === 'pm-chat-form') {
     e.preventDefault();
+    if (!ui.activeProjectId) {
+      toast('Add a local git repository first', 'warn');
+      return;
+    }
     const input = document.getElementById('pm-chat-input');
     const text = input?.value.trim();
     if (!text) return;
@@ -3343,6 +4968,7 @@ document.addEventListener('submit', (e) => {
     ];
     ui.pmThinking = true;
     ui.pmLiveBuffer = '';
+    pmDeltaPendingScroll = true;
     ui.pmPhase = `Starting ${modelName}…`;
     ui.pmStartedAt = new Date().toISOString();
     render();
@@ -3594,25 +5220,59 @@ document.addEventListener('change', (e) => {
     ui.composerMode = el.value;
     return;
   }
+  if (el.id === 'new-task-project') {
+    const selStage = document.getElementById('new-task-stage');
+    if (selStage && ui.data) {
+      const stages = (ui.data.pipelines[el.value]?.config?.stages || []).filter((s) => s.enabled);
+      selStage.innerHTML = stages.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+    }
+    return;
+  }
+  if (el.id === 'integration-target-project' || el.id === 'import-modal-project') {
+    ui.importTargetProjectId = el.value;
+    return;
+  }
   if (el.id === 'wf-project-select') {
-    ui.page = { kind: 'stage', projectId: el.value, stageId: null };
-    ui.wfDraft = null;
-    render();
+    const nextProjectId = el.value;
+    const prevProjectId = ui.wfDraft?.projectId || ui.page.projectId;
+    void confirmLeaveWorkflowIfDirty().then((ok) => {
+      if (!ok) {
+        el.value = prevProjectId || '';
+        return;
+      }
+      ui.page = { kind: 'stage', projectId: nextProjectId, stageId: null };
+      ui.wfDraft = null;
+      render();
+    });
     return;
   }
   if (el.id === 'wf-preset-select' && el.value && ui.wfDraft) {
     const preset = el.value;
     el.value = '';
-    void api(`/api/pipeline/${encodeURIComponent(ui.wfDraft.projectId)}/preset`, {
-      method: 'POST',
-      body: JSON.stringify({ preset }),
-    })
-      .then(() => {
-        ui.wfDraft = null;
-        toast(`Loaded "${preset}" workflow preset`);
-        return loadBootstrap();
+    const applyPresetNow = () => {
+      void api(`/api/pipeline/${encodeURIComponent(ui.wfDraft.projectId)}/preset`, {
+        method: 'POST',
+        body: JSON.stringify({ preset }),
       })
-      .catch((err) => toast(err.message, 'warn'));
+        .then(() => {
+          ui.wfDraft = null;
+          toast(`Loaded "${preset}" workflow preset`);
+          return loadBootstrap();
+        })
+        .catch((err) => toast(err.message, 'warn'));
+    };
+    if (ui.wfDraft.dirty) {
+      void showConfirmDialog({
+        title: 'Overwrite Unsaved Workflow?',
+        message: `You have unsaved changes. Replace the current workflow with the "${preset}" preset?`,
+        confirmLabel: 'Overwrite with Preset',
+        danger: true,
+      }).then((ok) => {
+        if (ok) applyPresetNow();
+      });
+    } else {
+      applyPresetNow();
+    }
     return;
   }
   const selEdge = getSelectedWorkflowEdge();
@@ -3687,12 +5347,18 @@ document.addEventListener('input', (e) => {
     st[el.dataset.draftField] = el.value;
     markWorkflowDirty();
     if (el.dataset.draftField === 'name') {
-      const nodeTitle = document.querySelector(`[data-wf-node="${st.id}"] .wf-node-title`);
+      const nodeTitle = document.querySelector(`[data-wf-node="${escapeCssAttr(st.id)}"] .wf-node-title`);
       if (nodeTitle) nodeTitle.textContent = el.value;
     }
   } else if (el.dataset.draftField === 'maxLoops' || el.dataset.draftField === 'maxTokens') {
-    st[el.dataset.draftField] = Number(el.value) || (el.dataset.draftField === 'maxTokens' ? 24000 : 1);
+    const rawNum = el.value === '' ? NaN : Number(el.value);
+    if (el.dataset.draftField === 'maxLoops') {
+      st.maxLoops = Number.isFinite(rawNum) ? rawNum : 0;
+    } else {
+      st.maxTokens = Number.isFinite(rawNum) ? rawNum : 24000;
+    }
     markWorkflowDirty();
+    updateWorkflowValidationUi();
   } else if (el.dataset.subName !== undefined) {
     const idx = Number(el.dataset.subName);
     if (st.subagents[idx]) {
@@ -3722,23 +5388,60 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    document.getElementById('new-task-modal')?.classList.add('hidden');
+    const confirmModal = document.getElementById('confirm-modal');
+    if (confirmModal && !confirmModal.classList.contains('hidden')) {
+      closeConfirmDialog(false);
+      return;
+    }
+    const addStageModal = document.getElementById('add-stage-modal');
+    if (addStageModal && !addStageModal.classList.contains('hidden')) {
+      addStageModal.classList.add('hidden');
+      return;
+    }
+    const createPrModal = document.getElementById('create-pr-modal');
+    if (createPrModal && !createPrModal.classList.contains('hidden')) {
+      createPrModal.classList.add('hidden');
+      return;
+    }
+    const importIssueModal = document.getElementById('import-issue-modal');
+    if (importIssueModal && !importIssueModal.classList.contains('hidden')) {
+      importIssueModal.classList.add('hidden');
+      return;
+    }
+    const newTaskModal = document.getElementById('new-task-modal');
+    if (newTaskModal && !newTaskModal.classList.contains('hidden')) {
+      newTaskModal.classList.add('hidden');
+      return;
+    }
     if (ui.activeDiffComment) {
       ui.activeDiffComment = null;
       render();
-    } else if (ui.inspectorOpen) {
+      return;
+    }
+    if (ui.inspectorOpen) {
       ui.inspectorOpen = false;
       render();
+      return;
     }
+    return;
   }
   if ((e.key === 'Delete' || e.key === 'Backspace') && ui.page.kind === 'stage' && ui.wfCanvas.selectedEdgeId) {
     const tag = e.target?.tagName;
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
       e.preventDefault();
-      ui.wfDraft.config.edges = ui.wfDraft.config.edges.filter((ed) => ed.id !== ui.wfCanvas.selectedEdgeId);
-      ui.wfCanvas.selectedEdgeId = null;
-      markWorkflowDirty();
-      render();
+      const edgeId = ui.wfCanvas.selectedEdgeId;
+      void showConfirmDialog({
+        title: 'Delete Edge?',
+        message: `Remove routing edge "${edgeId}" from the workflow draft?`,
+        confirmLabel: 'Delete Edge',
+        danger: true,
+      }).then((ok) => {
+        if (!ok || !ui.wfDraft) return;
+        ui.wfDraft.config.edges = ui.wfDraft.config.edges.filter((ed) => ed.id !== edgeId);
+        ui.wfCanvas.selectedEdgeId = null;
+        markWorkflowDirty();
+        render();
+      });
     }
   }
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && e.target?.id === 'pm-chat-input') {

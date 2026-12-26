@@ -1,5 +1,7 @@
 # 04 — Master Task List & Roadmap
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** Historical phase checklist kept for context. **Shipped in `v0.1.0` (macOS & Ubuntu/Linux):** schemas & Tarjan compiler, structured drivers (`agy`, `claude`, `codex`, `opencode`, `gemini`), worktree/port isolation, Quota Relay + Auto-Resume, 0-Token Pre-Gate, Serialized Merge Queue, SQLite WAL + FTS5 memory, lightweight `repo-map.ts`, web control plane UI, Visual Workflow Studio, Skills/MCP CRUD, GitHub/Jira integrations, and 19 automated tests. **`[Roadmap]`:** `node-pty` fallback, Tree-sitter/SCIP repo maps, `sqlite-vec`/RRF, Dreaming consolidation, PM meeting ingestion, Voice-to-Taste, Playwright UAT, Mobile PWA/E2EE relay, Tier-2 Docker/MicroVM sandbox, Post-Deploy Grafana/Sentry Sentinel, React/Vite migration, and Windows support.
+
 > Living roadmap across phases. Small, immediate starter tasks live in [`./initial-tasks/`](./initial-tasks/).
 
 ## Phase 0 — Decisions & Foundations (Current)

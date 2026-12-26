@@ -20,6 +20,12 @@ export interface ClassifierOptions {
  * while immediately triggering Quota Relay failover on hard quota exhaustion or
  * repeated identical error loops.
  */
+const AUTH_OR_MISSING_CLI_RX =
+  /\b(unauthorized|unauthenticated|forbidden|401|403|invalid[_\s-]*api[_\s-]*key|api[_\s-]*key\s+(?:is\s+)?(?:invalid|missing|required|expired)|login\s+required|not\s+authenticated|please\s+(?:log\s?in|sign\s?in|authenticate)|ENOENT|command\s+not\s+found|executable\s+not\s+found|binary\s+not\s+found)\b/i;
+
+const QUOTA_EXHAUSTION_RX =
+  /\b(http\s*429|status(?:\s*code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[_\s-]*limit(?:ed|\s+exceeded)?|quota[_\s-]*(?:exceeded|exhausted|limit)|usage[_\s-]*limit|resource[_\s-]*exhausted|credits?\s+(?:exhausted|depleted|exceeded)|billing\s+limit|insufficient[_\s-]*quota)\b/i;
+
 export class RateLimitClassifier {
   private readonly maxShortRetryAfterSec: number;
   private readonly maxTransientRetries: number;
@@ -113,10 +119,10 @@ export class RateLimitClassifier {
 
       if (p.reason === 'error' && p.error) {
         const msg = `${p.error.code} ${p.error.message}`;
-        if (/unauthorized|ENOENT|not found|invalid api key|auth/i.test(msg)) {
+        if (p.error.httpStatus === 401 || p.error.httpStatus === 403 || AUTH_OR_MISSING_CLI_RX.test(msg)) {
           return { kind: 'auth_skip', reason: p.error.message };
         }
-        if (/429|rate.?limit|quota|usageLimit|contextWindow/i.test(msg)) {
+        if (p.error.httpStatus === 429 || QUOTA_EXHAUSTION_RX.test(msg)) {
           return {
             kind: 'quota_relay',
             reason: p.error.message,

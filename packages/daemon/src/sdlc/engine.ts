@@ -10,7 +10,7 @@ import type { FactoryStore } from '../db/store.ts';
 import { matchesAnyGlob } from '../drivers/policy.ts';
 import { buildDefaultBenchFromInstalledClis } from '../drivers/registry.ts';
 import { makeId } from '../drivers/types.ts';
-import { runDeterministicPreGate, type PreGateCommand, type PreGateReport } from './pre-gate.ts';
+import { runDeterministicPreGateAsync, type PreGateCommand, type PreGateReport } from './pre-gate.ts';
 
 export interface ReviewerFinding {
   reviewerId: string;
@@ -132,6 +132,7 @@ export function createDefaultPipelineConfig(
         {
           id: 'gate',
           name: 'Gate',
+          // `kind: 'custom'` with preGateCommands executes deterministically with 0 LLM tokens in RealTaskExecutor
           kind: 'custom',
           order: 3,
           enabled: true,
@@ -473,10 +474,11 @@ export class SdlcEngine {
       tokensUsed: number;
     }>;
   }): Promise<ReviewFunnelResult> {
-    const preGate = runDeterministicPreGate({
+    const preGate = await runDeterministicPreGateAsync({
       worktreePath: input.worktreePath,
       baseCommit: input.baseCommit,
       allowedPaths: input.task.allowedPaths,
+      forbiddenPaths: input.task.forbiddenPaths,
       commands: input.preGateCommands,
       extraEnv: input.extraEnv,
     });

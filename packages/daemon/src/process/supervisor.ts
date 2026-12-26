@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,8 +17,12 @@ const SAFE_INHERITED_ENV_KEYS = [
   'TMP',
   'TEMP',
   'COLORTERM',
+  'SSH_AUTH_SOCK',
   'XDG_RUNTIME_DIR',
   'XDG_DATA_DIRS',
+  'XDG_CONFIG_HOME',
+  'CODEX_HOME',
+  'CLAUDE_CONFIG_DIR',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'NO_PROXY',
@@ -52,6 +56,8 @@ export interface SpawnManagedOptions {
   attemptId: string;
   driver: string;
   extraEnv?: Record<string, string>;
+  /** Opt-in isolated CODEX_HOME/XDG_CONFIG_HOME directory. Disabled by default so users' OAuth/subscription auth stays intact. */
+  isolateAuthConfig?: boolean;
   isolatedConfigDir?: string;
 }
 
@@ -70,8 +76,9 @@ export interface CrashReconciliationReport {
 /**
  * Zero-inheritance environment builder:
  * - Never leaks arbitrary host secrets (AWS keys, unrelated tokens, etc.)
- * - Injects non-interactive safety flags so nested git/ssh never deadlock on hidden TTY prompts
- * - Isolates CODEX_HOME & XDG_CONFIG_HOME when requested to prevent multi-session state collisions
+ * - Preserves SSH_AUTH_SOCK & user auth dirs (CODEX_HOME, XDG_CONFIG_HOME, CLAUDE_CONFIG_DIR)
+ * - Injects non-interactive safety flags (GIT_TERMINAL_PROMPT=0, GIT_SSH_COMMAND) so nested git/ssh never deadlock
+ * - Only redirects CODEX_HOME & XDG_CONFIG_HOME when `isolatedConfigDir` is explicitly supplied
  */
 export function buildSanitizedEnv(
   extraEnv: Record<string, string> = {},
@@ -91,7 +98,7 @@ export function buildSanitizedEnv(
 
   // Non-interactive guards to eliminate hidden TTY prompt deadlocks
   env.GIT_TERMINAL_PROMPT = '0';
-  env.SSH_BATCH_MODE = 'yes';
+  env.GIT_SSH_COMMAND = process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes';
   env.PAGER = 'cat';
   env.GIT_PAGER = 'cat';
   env.NO_COLOR = '1';
@@ -174,6 +181,101 @@ export async function killProcessGroup(pgid: number, graceMs = 1500): Promise<vo
   }
 }
 
+const KNOWN_FACTORY_CMD_MARKERS =
+  /\b(agy|claude|codex|opencode|gemini|software-factory|app-server|stream-json|mock-(?:claude|codex|acp|agy))\b/i;
+
+function doesProcessBelongToFactory(
+  pid: number,
+  rec: { taskId: string; attemptId: string; driver: string; worktreePath: string },
+): boolean {
+  if (pid <= 1) return false;
+
+  // Linux: check /proc/<pid>/environ (exact FACTORY_TASK_ID match), /proc/<pid>/cwd, and /proc/<pid>/cmdline
+  const procDir = `/proc/${pid}`;
+  if (fs.existsSync(procDir)) {
+    try {
+      const environ = fs.readFileSync(path.join(procDir, 'environ'), 'utf8');
+      if (environ.includes(`FACTORY_TASK_ID=${rec.taskId}\0`) || environ.endsWith(`FACTORY_TASK_ID=${rec.taskId}`)) {
+        return true;
+      }
+      if (environ.includes('FACTORY_TASK_ID=')) {
+        // PID was reused by a DIFFERENT factory task — do not kill it
+        return false;
+      }
+    } catch {
+      // Fall through to cmdline/cwd inspection
+    }
+
+    try {
+      const cmdline = fs.readFileSync(path.join(procDir, 'cmdline'), 'utf8').replace(/\0/g, ' ').trim();
+      if (!cmdline) return false;
+      if (
+        (rec.attemptId && cmdline.includes(rec.attemptId)) ||
+        (rec.taskId && cmdline.includes(rec.taskId)) ||
+        (rec.worktreePath && cmdline.includes(rec.worktreePath)) ||
+        KNOWN_FACTORY_CMD_MARKERS.test(cmdline)
+      ) {
+        return true;
+      }
+      try {
+        const cwdLink = fs.readlinkSync(path.join(procDir, 'cwd'));
+        if (rec.worktreePath && path.resolve(cwdLink) === path.resolve(rec.worktreePath)) {
+          return true;
+        }
+      } catch {
+        // ignore unreadable cwd
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  // macOS / POSIX fallback via `ps`
+  try {
+    const argsOut = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    if (!argsOut) return false;
+    if (
+      (rec.attemptId && argsOut.includes(rec.attemptId)) ||
+      (rec.taskId && argsOut.includes(rec.taskId)) ||
+      (rec.worktreePath && argsOut.includes(rec.worktreePath)) ||
+      KNOWN_FACTORY_CMD_MARKERS.test(argsOut)
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  try {
+    const envOut = execFileSync('ps', ['eww', '-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    if (envOut.includes(`FACTORY_TASK_ID=${rec.taskId}`)) {
+      return true;
+    }
+  } catch {
+    // ignore if ps eww not permitted
+  }
+
+  return false;
+}
+
+function cleanupIsolatedDir(dir?: string): void {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 /**
  * OS Process-Group Supervisor with write-ahead SQLite PID registry and boot-time crash reconciliation.
  */
@@ -186,6 +288,9 @@ export class ProcessSupervisor {
   }
 
   public spawnManaged(opts: SpawnManagedOptions): ManagedProcess {
+    // Only isolate CODEX_HOME/XDG_CONFIG_HOME when explicitly opted in via isolateAuthConfig
+    const activeIsolatedDir = opts.isolateAuthConfig ? opts.isolatedConfigDir : undefined;
+
     const env = buildSanitizedEnv(
       {
         ...pickDriverAuthEnv(opts.driver),
@@ -193,7 +298,7 @@ export class ProcessSupervisor {
         FACTORY_ATTEMPT_ID: opts.attemptId,
         ...(opts.extraEnv ?? {}),
       },
-      opts.isolatedConfigDir,
+      activeIsolatedDir,
     );
 
     const child = spawn(opts.command, opts.args, {
@@ -203,11 +308,42 @@ export class ProcessSupervisor {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    // Always attach error listeners immediately after spawn() so ENOENT / EPIPE never crash the daemon
+    child.stdin?.on('error', () => {});
     const pid = child.pid;
+    const pgid = pid ?? -1;
+
+    let killed = false;
+    let finalized = false;
+    const finalize = (status: 'exited' | 'reaped') => {
+      if (finalized) return;
+      finalized = true;
+      if (pid && pid > 0) {
+        try {
+          this.store.markProcessStatus(pid, status);
+        } catch {
+          // Store may already be closed during shutdown/crash recovery
+        }
+        this.liveHandles.delete(pid);
+      }
+      cleanupIsolatedDir(activeIsolatedDir);
+    };
+
+    child.on('error', () => {
+      finalize('exited');
+    });
+
     if (!pid) {
-      throw new Error(`Failed to spawn driver binary "${opts.command}"`);
+      return {
+        pid: -1,
+        pgid: -1,
+        child,
+        killTree: async () => {
+          killed = true;
+          finalize('reaped');
+        },
+      };
     }
-    const pgid = pid;
 
     // Write-ahead persistence before returning handle
     this.store.registerProcess({
@@ -220,24 +356,17 @@ export class ProcessSupervisor {
       startedAt: new Date().toISOString(),
     });
 
-    let killed = false;
     const killTree = async (graceMs = 1500): Promise<void> => {
       if (killed) return;
       killed = true;
       await killProcessGroup(pgid, graceMs);
-      this.store.markProcessStatus(pid, 'reaped');
-      this.liveHandles.delete(pid);
+      finalize('reaped');
     };
 
     child.once('exit', () => {
       if (!killed) {
-        try {
-          this.store.markProcessStatus(pid, 'exited');
-        } catch {
-          // Store may already be closed during shutdown/crash recovery
-        }
+        finalize('exited');
       }
-      this.liveHandles.delete(pid);
     });
 
     const handle: ManagedProcess = { pid, pgid, child, killTree };
@@ -252,8 +381,8 @@ export class ProcessSupervisor {
 
   /**
    * Boot-time crash recovery: scans SQLite for previously `running` process groups,
-   * reaps any orphaned process trees left after a SIGKILL/OOM, and transitions their
-   * tasks to `paused_recoverable` for clean resume.
+   * verifies process identity before signalling `-pgid` (avoids killing unrelated host
+   * processes on PID reuse), reaps orphaned trees, and transitions tasks to `paused_recoverable`.
    */
   public async reconcileOrphansOnBoot(): Promise<CrashReconciliationReport> {
     const running = this.store.listRunningProcesses();
@@ -261,9 +390,14 @@ export class ProcessSupervisor {
     const pausedSet = new Set<string>();
 
     for (const rec of running) {
-      if (isProcessGroupAlive(rec.pgid) || isProcessAlive(rec.pid)) {
-        await killProcessGroup(rec.pgid, 1000);
-        reapedPids.push(rec.pid);
+      const pidAlive = isProcessAlive(rec.pid);
+      const pgidAlive = isProcessGroupAlive(rec.pgid);
+      if (pidAlive || pgidAlive) {
+        const probePid = pidAlive ? rec.pid : rec.pgid;
+        if (doesProcessBelongToFactory(probePid, rec)) {
+          await killProcessGroup(rec.pgid, 1000);
+          reapedPids.push(rec.pid);
+        }
       }
       this.store.markProcessStatus(rec.pid, 'reaped');
 

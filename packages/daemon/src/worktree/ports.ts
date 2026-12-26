@@ -35,6 +35,7 @@ export class RuntimePortAllocator {
   private readonly store: FactoryStore;
   private readonly basePort: number;
   private readonly maxSlots: number;
+  private allocChain: Promise<void> = Promise.resolve();
 
   constructor(store: FactoryStore, opts?: { basePort?: number; maxSlots?: number }) {
     this.store = store;
@@ -42,7 +43,21 @@ export class RuntimePortAllocator {
     this.maxSlots = opts?.maxSlots ?? 64;
   }
 
-  public async allocate(
+  public allocate(
+    taskId: string,
+    worktreePath: string,
+    branch: string,
+  ): Promise<AllocatedRuntimePorts> {
+    // Serialize allocations with an in-process promise mutex to eliminate TOCTOU slot collisions
+    const next = this.allocChain.then(() => this.allocateInner(taskId, worktreePath, branch));
+    this.allocChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async allocateInner(
     taskId: string,
     worktreePath: string,
     branch: string,

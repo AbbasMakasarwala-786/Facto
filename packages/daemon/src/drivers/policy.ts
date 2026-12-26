@@ -1,17 +1,19 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { PermissionDecision, PermissionRequestContext } from './types.ts';
 
 /**
  * Protected control-file globs that coding agents MUST NEVER mutate silently
  * (mitigates trust-handoff RCE CVEs via .git/hooks, .mcp.json, CI workflows, etc.).
+ * Case-insensitive to protect macOS APFS case-insensitive filesystems (.GIT/HOOKS).
  */
 export const PROTECTED_CONTROL_PATTERNS: RegExp[] = [
-  /(^|\/)\.git(\/|$)/,
-  /(^|\/)\.mcp\.json$/,
-  /(^|\/)\.claude\/settings(\.[^/]+)?\.json$/,
-  /(^|\/)\.vscode\/tasks\.json$/,
-  /(^|\/)\.github\/workflows(\/|$)/,
-  /(^|\/)\.factory\/workflows(\/|$)/,
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.mcp\.json$/i,
+  /(^|\/)\.claude\/settings(\.[^/]+)?\.json$/i,
+  /(^|\/)\.vscode\/tasks\.json$/i,
+  /(^|\/)\.github\/workflows(\/|$)/i,
+  /(^|\/)\.factory\/workflows(\/|$)/i,
 ];
 
 const READ_ONLY_TOOLS = new Set([
@@ -46,14 +48,31 @@ export function globToRegex(glob: string): RegExp {
   return new RegExp(`^${pattern}$`);
 }
 
+function resolveWithNearestRealParent(absPath: string): string {
+  const trailing: string[] = [];
+  let cur = path.resolve(absPath);
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(absPath);
+      trailing.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 export function normalizeWorktreeRelPath(worktreeRoot: string, rawPath: string): {
   relPath: string;
   escapesWorktree: boolean;
 } {
-  const resolvedRoot = path.resolve(worktreeRoot);
-  const resolvedTarget = path.isAbsolute(rawPath)
+  const resolvedRoot = resolveWithNearestRealParent(path.resolve(worktreeRoot));
+  const candidateTarget = path.isAbsolute(rawPath)
     ? path.resolve(rawPath)
     : path.resolve(resolvedRoot, rawPath);
+  const resolvedTarget = resolveWithNearestRealParent(candidateTarget);
   const rel = path.relative(resolvedRoot, resolvedTarget).replace(/\\/g, '/');
   const escapesWorktree = rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
   return { relPath: rel, escapesWorktree };
@@ -65,7 +84,7 @@ export function isProtectedControlPath(relPath: string): boolean {
 }
 
 export function matchesAnyGlob(relPath: string, globs: string[]): boolean {
-  if (globs.length === 0) return true;
+  if (globs.length === 0) return false;
   const clean = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   return globs.some((g) => globToRegex(g).test(clean));
 }
@@ -127,14 +146,16 @@ export function evaluatePermissionPolicy(input: PolicyEvaluationInput): PolicyRe
     }
   }
 
-  // Detect shell command attempting to touch .git/hooks or .mcp.json directly
+  // Detect shell command attempting to touch protected paths or host root (case-insensitive for macOS APFS)
   const cmdStr =
     typeof request.input.command === 'string'
       ? request.input.command
       : typeof request.input.cmd === 'string'
         ? request.input.cmd
         : '';
-  if (cmdStr && (/\.git\/hooks|\.git\/config|\.mcp\.json|rm\s+-rf\s+~|rm\s+-rf\s+\/(\s|$)/.test(cmdStr))) {
+  const dangerousShellRx =
+    /\.git\/hooks|\.git\/config|\.mcp\.json|\.claude\/settings|\.vscode\/tasks\.json|\.github\/workflows|\.factory\/workflows|\bgit\s+config\b[^;\n]*\bcore\.hookspath\b|\bcd\s+['"]?(?:\.\/)?\.git(?:\/|['"\s;]|$)|\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r)\s+(?:~|\$\{?HOME\}?|\/\*|\/(?:\s|$))/i;
+  if (cmdStr && dangerousShellRx.test(cmdStr)) {
     return {
       action: 'resolve',
       decision: {

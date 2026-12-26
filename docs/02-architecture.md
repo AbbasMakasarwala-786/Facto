@@ -1,5 +1,7 @@
 # 02 — System Architecture
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** Preserves the target architecture. **Shipped in `v0.1.0`:** structured stdio drivers (`agy-native`, `claude-native`, `codex-native`, `acp-native`), git worktrees + port allocator + Tier-1 policy/git hardening, Quota Relay + `HANDOFF.md` + auto-resume scheduler, 0-Token Pre-Gate, Serialized Merge Queue, SQLite WAL + FTS5 store, lightweight mtime-cached `repo-map.ts`, KV-prefix prompt packer, and GitHub/Jira integrations. **`[Roadmap]`:** `node-pty` fallback, Tier-2 Docker/MicroVM sandbox + secret-injecting proxy, `sqlite-vec`/RRF & Dreaming consolidation, Tree-sitter/SCIP indexer, Playwright UAT, Post-Deploy Grafana/Sentry Sentinel, and Mobile PWA/E2EE relay.
+
 ## High-Level Topology
 
 ```text

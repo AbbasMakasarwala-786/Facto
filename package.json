@@ -16,11 +16,19 @@
     "facto": "./bin/facto",
     "factory": "./bin/factory"
   },
+  "files": [
+    "bin",
+    "packages",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "scripts": {
     "doctor": "node --no-warnings ./packages/cli/src/main.ts doctor",
     "init": "node --no-warnings ./packages/cli/src/main.ts init",
     "up": "node --no-warnings ./packages/cli/src/main.ts up",
     "facto": "node --no-warnings ./packages/cli/src/main.ts",
+    "check": "node --check packages/web/app.js && node --check packages/web/workflow-canvas.js",
     "test": "node --no-warnings --test tests/*.test.ts"
   },
   "workspaces": [

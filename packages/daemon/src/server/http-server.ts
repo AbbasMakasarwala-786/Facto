@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -5,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   McpConnectorSpecSchema,
   MemoryCardSchema,
+  SchemaValidationError,
   SkillSpecSchema,
   WorkflowConfigSchema,
   validateWorkflowGraph,
@@ -18,12 +20,38 @@ import {
   warmCliAndModelCacheAsync,
 } from '../drivers/registry.ts';
 import { makeId } from '../drivers/types.ts';
+import {
+  IntegrationError,
+  getGithubIssue,
+  getGithubStatus,
+  getJiraIssue,
+  getJiraStatus,
+  listGithubIssues,
+  listGithubPrs,
+  listJiraIssues,
+  postJiraComment,
+  pushBranchAndCreatePr,
+  updateGithubConfig,
+  updateJiraConfig,
+} from '../integrations/index.ts';
 import { PmRouter } from '../pm/pm-router.ts';
 import { ProcessSupervisor } from '../process/supervisor.ts';
 import { SdlcEngine, createDefaultPipelineConfig, type BuiltinPipelinePreset } from '../sdlc/engine.ts';
 import { RealPmAgentService, RealTaskExecutor, inspectGitRepoInfo } from '../sdlc/executor.ts';
 import { CliUsageMonitor } from '../usage/quota-monitor.ts';
 import { QuotaResumeScheduler } from '../usage/resume-scheduler.ts';
+
+const MAX_BODY_BYTES = 1_048_576; // 1 MB
+const MAX_SSE_CLIENTS = 64;
+const SSE_HEARTBEAT_MS = 25_000;
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+};
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -33,7 +61,65 @@ const MIME_TYPES: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json; charset=utf-8',
 };
+
+const STATIC_ASSET_EXTS = new Set([
+  '.js',
+  '.mjs',
+  '.css',
+  '.svg',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.ico',
+  '.woff',
+  '.woff2',
+  '.json',
+  '.map',
+]);
+
+const VALID_PRESETS = new Set<BuiltinPipelinePreset>(['solo', 'strict', 'production', 'zazen_factory']);
+const VALID_TASK_ACTIONS = new Set([
+  'abort',
+  'steer',
+  'resolve_escalation',
+  'approve_advance',
+  'bounce_build',
+  'retry_stage',
+  'swap_agent',
+  'merge',
+  'resume_quota_now',
+  'cancel_auto_resume',
+  'ask_pm',
+]);
+
+const ALLOWED_SETTINGS_KEYS = new Set([
+  'theme',
+  'pmModel',
+  'dailyUsdCap',
+  'defaultSandboxTier',
+  'autoResumeOnQuotaRefresh',
+  'defaultQuotaCooldownSec',
+  'autoApproveBuildTools',
+]);
+
+class HttpError extends Error {
+  public readonly statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.statusCode = statusCode;
+  }
+}
 
 export interface DaemonServerOptions {
   repoRoot: string;
@@ -41,34 +127,136 @@ export interface DaemonServerOptions {
   webRoot?: string;
   host?: string;
   port?: number;
+  authToken?: string;
 }
 
 export interface RunningDaemonServer {
   host: string;
   port: number;
   url: string;
+  authToken: string | null;
   store: FactoryStore;
   usageMonitor: CliUsageMonitor;
   resumeScheduler: QuotaResumeScheduler;
   close: () => Promise<void>;
 }
 
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === '::1' || h === 'localhost';
+}
+
+function normalizeHostname(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+}
+
+function parseHostHeader(rawHost: string | undefined): { hostname: string; port: string | null } | null {
+  if (!rawHost) return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/@\\?#]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (!parsed.hostname) return null;
+    return { hostname: normalizeHostname(parsed.hostname), port: parsed.port || null };
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function extractRequestToken(req: IncomingMessage, url: URL): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader)) {
+    const tok = authHeader.replace(/^bearer\s+/i, '').trim();
+    if (tok) return tok;
+  }
+  const xTok = req.headers['x-facto-token'];
+  if (typeof xTok === 'string' && xTok.trim()) {
+    return xTok.trim();
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies.facto_token) return cookies.facto_token;
+  const qTok = url.searchParams.get('token');
+  if (qTok) return qTok;
+  return null;
+}
+
+function validateHttpUrl(raw: string, fieldName: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new HttpError(400, `Invalid ${fieldName}: "${raw}" (must be a valid http:// or https:// URL).`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HttpError(400, `Invalid ${fieldName}: only http:// and https:// URLs are allowed.`);
+  }
+  return raw;
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const contentLen = req.headers['content-length'];
+  if (typeof contentLen === 'string' && /^\d+$/.test(contentLen)) {
+    if (Number(contentLen) > MAX_BODY_BYTES) {
+      throw new HttpError(413, 'Request body too large (max 1 MB)');
+    }
+  }
+
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.byteLength;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new HttpError(413, 'Request body too large (max 1 MB)');
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HttpError(400, 'Expected JSON object body');
+  }
+  return parsed as Record<string, unknown>;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const data = Buffer.from(`${JSON.stringify(body)}\n`, 'utf8');
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(data.length),
     'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    ...(extraHeaders ?? {}),
   });
   res.end(data);
 }
@@ -107,11 +295,18 @@ function ensureRealWorkspaceInitialized(
 export async function startDaemonServer(opts: DaemonServerOptions): Promise<RunningDaemonServer> {
   const repoRoot = path.resolve(opts.repoRoot);
   const dbPath = opts.dbPath ?? path.join(repoRoot, '.factory', 'factory.db');
-  const host = opts.host ?? '0.0.0.0';
+  const host = opts.host ?? '127.0.0.1';
   const port = opts.port ?? 4310;
+  const boundLoopback = isLoopbackHost(host);
+  const activeAuthToken =
+    typeof opts.authToken === 'string' && opts.authToken.trim().length > 0
+      ? opts.authToken.trim()
+      : !boundLoopback
+        ? crypto.randomBytes(24).toString('base64url')
+        : null;
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const webRoot = opts.webRoot ?? path.resolve(__dirname, '../../../web');
+  const webRoot = path.resolve(opts.webRoot ?? path.resolve(__dirname, '../../../web'));
 
   const store = new FactoryStore(dbPath);
   store.ensureBuiltinCatalogs();
@@ -135,6 +330,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   };
 
+  const sseHeartbeatTimer = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(': ping\n\n');
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, SSE_HEARTBEAT_MS);
+  sseHeartbeatTimer.unref();
+
   const usageMonitor = new CliUsageMonitor(store, { broadcast });
   let executorRef: RealTaskExecutor | null = null;
   const resumeScheduler = new QuotaResumeScheduler(store, usageMonitor, {
@@ -151,6 +357,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const pmAgent = new RealPmAgentService(store, supervisor, { broadcast, usageMonitor, resumeScheduler });
   const executor = new RealTaskExecutor(store, supervisor, sdlc, { broadcast, usageMonitor, resumeScheduler });
   executorRef = executor;
+
+  const fireAndForgetStage = (
+    taskId: string,
+    stageId: string,
+    stageOpts?: Parameters<RealTaskExecutor['executeStage']>[2],
+  ) => {
+    void executor.executeStage(taskId, stageId, stageOpts).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[Facto] Background executeStage failed for ${taskId}/${stageId}: ${msg}`);
+      try {
+        store.updateTaskStatus(taskId, 'waiting_human', stageId);
+        broadcast('state.changed', { reason: 'stage.error', taskId, stageId, error: msg });
+      } catch {
+        // ignore if store closed
+      }
+    });
+  };
 
   // Recover any tasks parked waiting for CLI quota refresh across daemon restarts!
   resumeScheduler.recoverOnBoot();
@@ -185,8 +408,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       // Non-fatal if CLI unavailable in isolated env
     });
 
-  const buildEnrichedTasks = () => {
-    const rawTasks = store.listTasks();
+  const buildEnrichedTasks = (projectFilter?: string) => {
+    const rawTasks = projectFilter
+      ? store.listTasks().filter((t) => t.projectId === projectFilter)
+      : store.listTasks();
     const openEscalations = store.listOpenEscalations();
     const leases = store.listWorktreeLeases();
     const leaseByTask = new Map(leases.map((l) => [l.taskId, l]));
@@ -261,6 +486,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       settings: {
         autoResumeOnQuotaRefresh: true,
         defaultQuotaCooldownSec: 900,
+        autoApproveBuildTools: false,
         ...(store.getGlobalSettings() ?? { theme: 'dark', dailyUsdCap: 25, defaultSandboxTier: 1 }),
       },
       repoMap: {
@@ -274,24 +500,106 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
-        const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-        const pathname = url.pathname;
         const method = req.method ?? 'GET';
 
+        // Handle CORS/preflight OPTIONS cleanly
+        if (method === 'OPTIONS') {
+          res.writeHead(204, { ...SECURITY_HEADERS });
+          res.end();
+          return;
+        }
+
+        // Validate Host header (prevents crashes on malformed Host & blocks DNS rebinding on loopback)
+        const parsedHost = parseHostHeader(req.headers.host);
+        if (req.headers.host !== undefined && !parsedHost) {
+          sendJson(res, 400, { error: 'Malformed Host header' });
+          return;
+        }
+
+        const boundHostname = normalizeHostname(host);
+        if (boundLoopback && parsedHost) {
+          const h = parsedHost.hostname;
+          if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== boundHostname) {
+            sendJson(res, 403, { error: 'Forbidden Host header' });
+            return;
+          }
+        }
+
+        let url: URL;
+        try {
+          const hostForUrl = parsedHost
+            ? parsedHost.hostname.includes(':')
+              ? `[${parsedHost.hostname}]${parsedHost.port ? `:${parsedHost.port}` : ''}`
+              : `${parsedHost.hostname}${parsedHost.port ? `:${parsedHost.port}` : ''}`
+            : '127.0.0.1';
+          url = new URL(req.url ?? '/', `http://${hostForUrl}`);
+        } catch {
+          sendJson(res, 400, { error: 'Malformed request URL' });
+          return;
+        }
+
+        const pathname = url.pathname;
+
+        // Public minimal health check
         if (pathname === '/health' && method === 'GET') {
           sendJson(res, 200, { ok: true, app: 'software-factory-daemon', mode: 'real' });
           return;
         }
 
+        // Origin CSRF check for state-changing /api/* requests
+        if (
+          pathname.startsWith('/api/') &&
+          (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
+        ) {
+          const originHeader = req.headers.origin;
+          if (typeof originHeader === 'string' && originHeader.trim()) {
+            let originHost: string;
+            try {
+              originHost = normalizeHostname(new URL(originHeader).hostname);
+            } catch {
+              sendJson(res, 403, { error: 'Invalid Origin header' });
+              return;
+            }
+            const reqHost = parsedHost?.hostname ?? boundHostname;
+            const originAllowed = boundLoopback
+              ? originHost === '127.0.0.1' ||
+                originHost === 'localhost' ||
+                originHost === '::1' ||
+                originHost === boundHostname ||
+                originHost === reqHost
+              : originHost === reqHost;
+            if (!originAllowed) {
+              sendJson(res, 403, { error: 'Cross-origin state-changing request blocked' });
+              return;
+            }
+          }
+        }
+
+        // Pairing token auth for /api/* routes when active
+        if (activeAuthToken && pathname.startsWith('/api/')) {
+          const provided = extractRequestToken(req, url);
+          if (!provided || !timingSafeTokenEqual(provided, activeAuthToken)) {
+            sendJson(res, 401, { error: 'Authentication required. Provide Facto pairing token.' });
+            return;
+          }
+        }
+
         if (pathname === '/api/stream' && method === 'GET') {
+          if (sseClients.size >= MAX_SSE_CLIENTS) {
+            sendJson(res, 503, { error: 'Too many active SSE clients' });
+            return;
+          }
           res.writeHead(200, {
+            ...SECURITY_HEADERS,
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
             Connection: 'keep-alive',
           });
           res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
           sseClients.add(res);
-          req.on('close', () => sseClients.delete(res));
+          const cleanup = () => sseClients.delete(res);
+          req.on('close', cleanup);
+          req.on('error', cleanup);
           return;
         }
 
@@ -352,6 +660,149 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
+        // ---- GitHub & Jira Integrations API ----
+        if (pathname === '/api/integrations' && method === 'GET') {
+          const github = await getGithubStatus(store, repoRoot);
+          const jira = getJiraStatus(store);
+          sendJson(res, 200, { github, jira });
+          return;
+        }
+
+        if (pathname === '/api/integrations/github' && method === 'PUT') {
+          const body = await readJsonBody(req);
+          const github = await updateGithubConfig(store, body, repoRoot);
+          broadcast('state.changed', { reason: 'integrations.github.updated' });
+          sendJson(res, 200, github);
+          return;
+        }
+
+        if (pathname === '/api/integrations/jira' && method === 'PUT') {
+          const body = await readJsonBody(req);
+          const jira = updateJiraConfig(store, body);
+          broadcast('state.changed', { reason: 'integrations.jira.updated' });
+          sendJson(res, 200, jira);
+          return;
+        }
+
+        if (pathname === '/api/integrations/github/issues' && method === 'GET') {
+          const repo = url.searchParams.get('repo') ?? undefined;
+          const state = url.searchParams.get('state') ?? 'open';
+          const data = await listGithubIssues(store, { repo, state, repoRoot });
+          sendJson(res, 200, data);
+          return;
+        }
+
+        if (pathname === '/api/integrations/github/prs' && method === 'GET') {
+          const repo = url.searchParams.get('repo') ?? undefined;
+          const state = url.searchParams.get('state') ?? 'open';
+          const data = await listGithubPrs(store, { repo, state, repoRoot });
+          sendJson(res, 200, data);
+          return;
+        }
+
+        if (pathname === '/api/integrations/github/import' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const projectId = String(body.projectId ?? store.listProjects()[0]?.id ?? '').trim();
+          const proj = store.listProjects().find((p) => p.id === projectId);
+          if (!proj) return sendJson(res, 404, { error: `Project "${projectId}" not found.` });
+          const issueNumber = Number(body.issueNumber);
+          const issue = await getGithubIssue(store, {
+            repo: typeof body.repo === 'string' ? body.repo : undefined,
+            issueNumber,
+            repoRoot: proj.repoPath,
+          });
+          const task = await executor.launchNewTask({
+            projectId,
+            title: `[GH #${issue.number}] ${issue.title}`.slice(0, 140),
+            goal: [
+              issue.body.trim() || issue.title,
+              '',
+              `Source: ${issue.url}`,
+              issue.labels.length ? `Labels: ${issue.labels.join(', ')}` : '',
+            ].filter(Boolean).join('\n'),
+            acceptanceCriteria: [
+              `Resolve GitHub issue #${issue.number}: ${issue.title}`,
+              `Reference: ${issue.url}`,
+            ],
+            autoStart: false,
+          });
+          sendJson(res, 201, { task });
+          return;
+        }
+
+        const ghPrMatch = pathname.match(/^\/api\/integrations\/github\/tasks\/([^/]+)\/pr$/);
+        if (ghPrMatch && method === 'POST') {
+          const taskId = decodeURIComponent(ghPrMatch[1]!);
+          const task = store.getTask(taskId);
+          if (!task) return sendJson(res, 404, { error: `Task "${taskId}" not found.` });
+          const proj = store.listProjects().find((p) => p.id === task.projectId);
+          if (!proj) return sendJson(res, 404, { error: `Project "${task.projectId}" not found.` });
+          const branch = task.worktreeBranch;
+          if (!branch) return sendJson(res, 400, { error: `Task "${taskId}" does not have a git branch.` });
+          const body = await readJsonBody(req);
+          const prRes = await pushBranchAndCreatePr(store, {
+            repoPath: proj.repoPath,
+            branch,
+            title:
+              typeof body.title === 'string' && body.title.trim()
+                ? body.title.trim()
+                : `${task.id}: ${task.title}`,
+            body:
+              typeof body.body === 'string'
+                ? body.body
+                : `${task.goal}\n\nCreated by Facto from task \`${task.id}\`.`,
+            baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : undefined,
+            draft: typeof body.draft === 'boolean' ? body.draft : undefined,
+            repo: typeof body.repo === 'string' ? body.repo : undefined,
+          });
+          sendJson(res, 200, prRes);
+          return;
+        }
+
+        if (pathname === '/api/integrations/jira/issues' && method === 'GET') {
+          const jql = url.searchParams.get('jql') ?? undefined;
+          const data = await listJiraIssues(store, { jql });
+          sendJson(res, 200, data);
+          return;
+        }
+
+        if (pathname === '/api/integrations/jira/import' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const projectId = String(body.projectId ?? store.listProjects()[0]?.id ?? '').trim();
+          const proj = store.listProjects().find((p) => p.id === projectId);
+          if (!proj) return sendJson(res, 404, { error: `Project "${projectId}" not found.` });
+          const issueKey = String(body.issueKey ?? '').trim();
+          const issue = await getJiraIssue(store, issueKey);
+          const task = await executor.launchNewTask({
+            projectId,
+            title: `[${issue.key}] ${issue.summary}`.slice(0, 140),
+            goal: [
+              issue.description.trim() || issue.summary,
+              '',
+              `Source: ${issue.url}`,
+              issue.status ? `Jira Status: ${issue.status}` : '',
+              issue.priority ? `Priority: ${issue.priority}` : '',
+              issue.issueType ? `Type: ${issue.issueType}` : '',
+            ].filter(Boolean).join('\n'),
+            acceptanceCriteria: [
+              `Resolve Jira issue ${issue.key}: ${issue.summary}`,
+              `Reference: ${issue.url}`,
+            ],
+            autoStart: false,
+          });
+          sendJson(res, 201, { task });
+          return;
+        }
+
+        const jiraCommentMatch = pathname.match(/^\/api\/integrations\/jira\/issues\/([^/]+)\/comment$/);
+        if (jiraCommentMatch && method === 'POST') {
+          const issueKey = decodeURIComponent(jiraCommentMatch[1]!);
+          const body = await readJsonBody(req);
+          const result = await postJiraComment(store, issueKey, String(body.body ?? ''));
+          sendJson(res, 200, result);
+          return;
+        }
+
         // Register real local git repository as a Project
         if (pathname === '/api/projects' && method === 'POST') {
           const body = await readJsonBody(req);
@@ -409,6 +860,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
           if (method === 'POST' && sub === '/launch-task') {
             const body = await readJsonBody(req);
+            const proj = store.listProjects().find((p) => p.id === projectId);
+            if (!proj) return sendJson(res, 404, { error: `Project "${projectId}" not found.` });
             const task = await executor.launchNewTask({
               projectId,
               title: String(body.title ?? '').trim() || 'New Task',
@@ -423,10 +876,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
         }
 
+        // List tasks
+        if (pathname === '/api/tasks' && method === 'GET') {
+          const projectId = url.searchParams.get('projectId') ?? undefined;
+          sendJson(res, 200, { tasks: buildEnrichedTasks(projectId) });
+          return;
+        }
+
         // Create & launch a real Task directly in an isolated git worktree
         if (pathname === '/api/tasks' && method === 'POST') {
           const body = await readJsonBody(req);
           const projectId = String(body.projectId ?? store.listProjects()[0]?.id ?? '');
+          const proj = store.listProjects().find((p) => p.id === projectId);
+          if (!proj) return sendJson(res, 404, { error: `Project "${projectId}" not found.` });
           const title = String(body.title ?? '').trim();
           const goal = String(body.goal ?? title).trim();
           if (!title) return sendJson(res, 400, { error: 'Task title is required' });
@@ -449,19 +911,32 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        // Task live events, real worktree diff, decisions, delete
+        // Task detail, live events, real worktree diff, decisions, delete
         const taskSubMatch = pathname.match(/^\/api\/tasks\/([^/]+)(\/events|\/diff|\/decisions)?$/);
         if (taskSubMatch) {
           const taskId = decodeURIComponent(taskSubMatch[1]!);
           const sub = taskSubMatch[2] ?? '';
 
+          if (method === 'GET' && sub === '') {
+            const enriched = buildEnrichedTasks().find((t) => t.id === taskId);
+            if (!enriched) return sendJson(res, 404, { error: `Task ${taskId} not found` });
+            sendJson(res, 200, { task: enriched });
+            return;
+          }
+
           if (method === 'DELETE' && sub === '') {
+            if (!store.getTask(taskId)) {
+              return sendJson(res, 404, { error: `Task ${taskId} not found` });
+            }
             await executor.deleteTask(taskId);
             sendJson(res, 200, { ok: true });
             return;
           }
 
           if (method === 'GET' && sub === '/events') {
+            if (!store.getTask(taskId)) {
+              return sendJson(res, 404, { error: `Task ${taskId} not found` });
+            }
             const afterSeq = Number(url.searchParams.get('after_seq') ?? '0');
             sendJson(res, 200, {
               taskId,
@@ -473,6 +948,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
 
           if (method === 'GET' && sub === '/diff') {
+            if (!store.getTask(taskId)) {
+              return sendJson(res, 404, { error: `Task ${taskId} not found` });
+            }
             sendJson(res, 200, executor.getLiveWorktreeDiff(taskId));
             return;
           }
@@ -492,6 +970,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             if (!task) return sendJson(res, 404, { error: `Task ${taskId} not found` });
 
             const action = String(body.action ?? 'steer');
+            if (!VALID_TASK_ACTIONS.has(action)) {
+              return sendJson(res, 400, {
+                error: `Unknown task action "${action}". Allowed: ${[...VALID_TASK_ACTIONS].join(', ')}`,
+              });
+            }
+
             const pipeline = sdlc.ensureDefaultPipeline(task.projectId);
             const enabledStages = pipeline.stages.filter((s) => s.enabled);
             const curIdx = enabledStages.findIndex((s) => s.id === task.currentStageId);
@@ -521,7 +1005,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 body.mode === 'plan' || body.mode === 'accept-edits' || body.mode === 'auto'
                   ? body.mode
                   : undefined;
-              void executor.executeStage(taskId, task.currentStageId, {
+              fireAndForgetStage(taskId, task.currentStageId, {
                 steerPrompt: diffComment ? undefined : effectiveText,
                 diffComment,
                 modelOverride,
@@ -541,7 +1025,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   answer,
                   saveToProductMemory: body.saveToMemory !== false,
                 });
-                void executor.executeStage(taskId, task.currentStageId, {
+                fireAndForgetStage(taskId, task.currentStageId, {
                   steerPrompt: `Human product decision resolved: "${answer}". Continue executing the stage strictly following this decision.`,
                 });
                 payload = { ok: true, taskId, action, savedMemoryCard: resObj.memoryCard };
@@ -553,7 +1037,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 const mergeRes = await executor.mergeTask(taskId);
                 payload = { ok: mergeRes.status === 'merged', taskId, action: 'merge', mergeResult: mergeRes };
               } else if (nextStage) {
-                void executor.executeStage(taskId, nextStage.id);
+                fireAndForgetStage(taskId, nextStage.id);
                 payload = { ok: true, taskId, action, nextStageId: nextStage.id };
               } else {
                 const mergeRes = await executor.mergeTask(taskId);
@@ -561,12 +1045,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             } else if (action === 'bounce_build') {
               const buildStage = enabledStages.find((s) => s.kind === 'build') ?? enabledStages[0]!;
-              void executor.executeStage(taskId, buildStage.id, {
+              fireAndForgetStage(taskId, buildStage.id, {
                 steerPrompt: 'Pre-Gate verification checks failed. Fix the failing tests/lint issues cleanly in this worktree.',
               });
               payload = { ok: true, taskId, action, nextStageId: buildStage.id };
             } else if (action === 'retry_stage') {
-              void executor.executeStage(taskId, task.currentStageId);
+              fireAndForgetStage(taskId, task.currentStageId);
               payload = { ok: true, taskId, action };
             } else if (action === 'swap_agent') {
               const swapRes = await executor.swapAgent(taskId);
@@ -664,11 +1148,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           if (method === 'POST' && sub === '/preset') {
             const body = await readJsonBody(req);
-            const rawPreset = String(body.preset ?? 'zazen_factory');
-            const preset: BuiltinPipelinePreset =
-              rawPreset === 'solo' || rawPreset === 'strict' || rawPreset === 'production' || rawPreset === 'zazen_factory'
-                ? rawPreset
-                : 'zazen_factory';
+            const rawPreset = String(body.preset ?? '');
+            if (!VALID_PRESETS.has(rawPreset as BuiltinPipelinePreset)) {
+              return sendJson(res, 400, {
+                error: `Unknown pipeline preset "${rawPreset}". Allowed: ${[...VALID_PRESETS].join(', ')}`,
+              });
+            }
+            const preset = rawPreset as BuiltinPipelinePreset;
             const cfg = createDefaultPipelineConfig(preset);
             const saved = store.savePipelineVersion({
               id: makeId('pv'),
@@ -737,6 +1223,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             return;
           }
           if (method === 'DELETE') {
+            if (!store.getSkill(skillId)) return sendJson(res, 404, { error: 'Skill not found' });
             store.deleteSkill(skillId);
             broadcast('state.changed', { reason: 'skill.deleted', id: skillId });
             sendJson(res, 200, { ok: true });
@@ -757,7 +1244,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             typeof body.id === 'string' && body.id.trim()
               ? body.id.trim()
               : name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || makeId('mcp');
-          const transport = body.transport === 'http' ? 'http' : 'stdio';
+          const rawTransport = body.transport === undefined ? 'stdio' : String(body.transport);
+          const urlVal = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined;
+          if (rawTransport === 'http' || rawTransport === 'sse') {
+            if (!urlVal) {
+              return sendJson(res, 400, { error: `MCP connector URL is required for transport "${rawTransport}"` });
+            }
+            validateHttpUrl(urlVal, 'MCP connector URL');
+          } else if (urlVal) {
+            validateHttpUrl(urlVal, 'MCP connector URL');
+          }
+          if (rawTransport !== 'stdio' && rawTransport !== 'http' && rawTransport !== 'sse') {
+            return sendJson(res, 400, { error: `Invalid transport "${rawTransport}". Expected "stdio" or "http".` });
+          }
+          if (rawTransport === 'sse') {
+            return sendJson(res, 400, { error: 'Transport "sse" is not yet supported; use "http" or "stdio".' });
+          }
+          const transport = rawTransport;
           const args = Array.isArray(body.args)
             ? body.args.map((a) => String(a).trim()).filter(Boolean)
             : typeof body.args === 'string'
@@ -775,7 +1278,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             transport,
             command: typeof body.command === 'string' && body.command.trim() ? body.command.trim() : undefined,
             args,
-            url: typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined,
+            url: urlVal,
             envKeys,
             enabled: body.enabled !== false,
             builtIn: false,
@@ -792,13 +1295,45 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const existing = store.getMcpConnector(mcpId);
             if (!existing) return sendJson(res, 404, { error: 'MCP connector not found' });
             const body = await readJsonBody(req);
+            if (body.transport === 'sse') {
+              return sendJson(res, 400, { error: 'Transport "sse" is not yet supported; use "http" or "stdio".' });
+            }
+            const nextTransport =
+              body.transport === 'http' ? 'http' : body.transport === 'stdio' ? 'stdio' : existing.transport;
+            const nextUrl =
+              typeof body.url === 'string' ? body.url.trim() || undefined : existing.url;
+            if (nextTransport === 'http' && nextUrl) {
+              validateHttpUrl(nextUrl, 'MCP connector URL');
+            } else if (nextTransport === 'http' && !nextUrl) {
+              return sendJson(res, 400, { error: 'MCP connector URL is required for transport "http"' });
+            } else if (nextUrl) {
+              validateHttpUrl(nextUrl, 'MCP connector URL');
+            }
+            const nextArgs =
+              body.args === undefined
+                ? existing.args
+                : Array.isArray(body.args)
+                  ? body.args.map((a) => String(a).trim()).filter(Boolean)
+                  : typeof body.args === 'string'
+                    ? body.args.trim().split(/\s+/).filter(Boolean)
+                    : existing.args;
+            const nextEnvKeys =
+              body.envKeys === undefined
+                ? existing.envKeys
+                : Array.isArray(body.envKeys)
+                  ? body.envKeys.map((k) => String(k).trim()).filter(Boolean)
+                  : typeof body.envKeys === 'string'
+                    ? body.envKeys.split(',').map((k) => k.trim()).filter(Boolean)
+                    : existing.envKeys;
             const updated = McpConnectorSpecSchema.parse({
               ...existing,
               name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name,
               description: typeof body.description === 'string' ? body.description.trim() : existing.description,
-              transport: body.transport === 'http' ? 'http' : body.transport === 'stdio' ? 'stdio' : existing.transport,
+              transport: nextTransport,
               command: typeof body.command === 'string' ? body.command.trim() || undefined : existing.command,
-              url: typeof body.url === 'string' ? body.url.trim() || undefined : existing.url,
+              args: nextArgs,
+              url: nextUrl,
+              envKeys: nextEnvKeys,
               enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
               updatedAt: new Date().toISOString(),
             });
@@ -808,6 +1343,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             return;
           }
           if (method === 'DELETE') {
+            if (!store.getMcpConnector(mcpId)) return sendJson(res, 404, { error: 'MCP connector not found' });
             store.deleteMcpConnector(mcpId);
             broadcast('state.changed', { reason: 'mcp.deleted', id: mcpId });
             sendJson(res, 200, { ok: true });
@@ -815,9 +1351,30 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
         }
 
-        // Memory CRUD
+        // Memory CRUD (with FTS5 search via ?q=...)
         if (pathname === '/api/memory' && method === 'GET') {
           const projectId = url.searchParams.get('projectId') ?? undefined;
+          const q = url.searchParams.get('q')?.trim() ?? '';
+          if (q) {
+            if (projectId) {
+              sendJson(res, 200, { memories: store.searchActiveMemories(q, projectId, 25) });
+            } else {
+              const seen = new Set<string>();
+              const combined = [];
+              const projectIds = store.listProjects().map((p) => p.id);
+              if (projectIds.length === 0) projectIds.push('');
+              for (const pid of projectIds) {
+                for (const card of store.searchActiveMemories(q, pid, 25)) {
+                  if (!seen.has(card.id)) {
+                    seen.add(card.id);
+                    combined.push(card);
+                  }
+                }
+              }
+              sendJson(res, 200, { memories: combined });
+            }
+            return;
+          }
           sendJson(res, 200, { memories: store.listMemoryCards(projectId) });
           return;
         }
@@ -843,7 +1400,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const memMatch = pathname.match(/^\/api\/memory\/([^/]+)$/);
         if (memMatch && method === 'DELETE') {
-          store.deleteMemoryCard(decodeURIComponent(memMatch[1]!));
+          const id = decodeURIComponent(memMatch[1]!);
+          const existing = store.listMemoryCards(undefined, true).find((m) => m.id === id);
+          if (!existing) return sendJson(res, 404, { error: 'Memory card not found' });
+          store.deleteMemoryCard(id);
           broadcast('state.changed', { reason: 'memory.deleted' });
           sendJson(res, 200, { ok: true });
           return;
@@ -865,46 +1425,123 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        // Global Settings
+        // Global Settings (fast non-blocking CLI/model reads!)
         if (pathname === '/api/settings' && method === 'GET') {
           sendJson(res, 200, {
             settings: store.getGlobalSettings() ?? {},
-            detectedClis: detectInstalledClis(),
-            availableModels: listAvailableModels(),
+            detectedClis: detectInstalledClis({ fast: true }),
+            availableModels: listAvailableModels({ fast: true }),
           });
           return;
         }
         if (pathname === '/api/settings' && method === 'PUT') {
           const body = await readJsonBody(req);
-          const merged = { ...(store.getGlobalSettings() ?? {}), ...body };
+          const filtered: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(body)) {
+            if (!ALLOWED_SETTINGS_KEYS.has(k)) continue;
+            if (k === 'autoApproveBuildTools' || k === 'autoResumeOnQuotaRefresh') {
+              if (typeof v !== 'boolean') {
+                return sendJson(res, 400, { error: `${k} must be a boolean` });
+              }
+            } else if (k === 'dailyUsdCap') {
+              if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+                return sendJson(res, 400, { error: 'dailyUsdCap must be a non-negative number' });
+              }
+            } else if (k === 'defaultQuotaCooldownSec') {
+              if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+                return sendJson(res, 400, { error: 'defaultQuotaCooldownSec must be a non-negative integer' });
+              }
+            } else if (k === 'defaultSandboxTier') {
+              if (v !== 1 && v !== 2) {
+                return sendJson(res, 400, { error: 'defaultSandboxTier must be 1 or 2' });
+              }
+            } else if (k === 'theme') {
+              if (v !== 'dark' && v !== 'light') {
+                return sendJson(res, 400, { error: 'theme must be "dark" or "light"' });
+              }
+            } else if (k === 'pmModel') {
+              if (typeof v !== 'string') {
+                return sendJson(res, 400, { error: 'pmModel must be a string' });
+              }
+            }
+            filtered[k] = v;
+          }
+          const merged = { ...(store.getGlobalSettings() ?? {}), ...filtered };
           store.saveGlobalSettings(merged);
           broadcast('state.changed', { reason: 'settings.updated' });
           sendJson(res, 200, { settings: merged });
           return;
         }
 
-        // Static UI files
-        const relFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        const candidate = path.resolve(webRoot, relFile);
-        const targetFile =
-          candidate.startsWith(webRoot) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-            ? candidate
-            : path.join(webRoot, 'index.html');
+        // Unmatched /api/* routes MUST return JSON 404 (never SPA index.html)
+        if (pathname.startsWith('/api/')) {
+          sendJson(res, 404, { error: 'API route not found' });
+          return;
+        }
+
+        // Static UI files with strict path traversal guard
+        let decodedRel: string;
+        try {
+          decodedRel = decodeURIComponent(pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, ''));
+        } catch {
+          sendJson(res, 400, { error: 'Invalid path encoding' });
+          return;
+        }
+        const candidate = path.resolve(webRoot, decodedRel);
+        const insideWebRoot = candidate === webRoot || candidate.startsWith(webRoot + path.sep);
+        const candidateExists = insideWebRoot && fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+
+        let targetFile: string;
+        if (candidateExists) {
+          targetFile = candidate;
+        } else {
+          const requestedExt = path.extname(decodedRel).toLowerCase();
+          if (!insideWebRoot || STATIC_ASSET_EXTS.has(requestedExt)) {
+            sendJson(res, 404, { error: 'Not found' });
+            return;
+          }
+          targetFile = path.join(webRoot, 'index.html');
+        }
 
         if (!fs.existsSync(targetFile)) {
           sendJson(res, 404, { error: 'Not found' });
           return;
         }
 
-        const ext = path.extname(targetFile);
+        const ext = path.extname(targetFile).toLowerCase();
         const content = fs.readFileSync(targetFile);
+        const extraHeaders: Record<string, string> = {};
+        if (activeAuthToken && ext === '.html') {
+          const qTok = url.searchParams.get('token');
+          if (qTok && timingSafeTokenEqual(qTok, activeAuthToken)) {
+            extraHeaders['Set-Cookie'] = `facto_token=${encodeURIComponent(activeAuthToken)}; HttpOnly; SameSite=Strict; Path=/`;
+          }
+        }
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
           'Content-Length': String(content.length),
           'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+          ...extraHeaders,
         });
         res.end(content);
       } catch (err) {
+        if (err instanceof HttpError || err instanceof IntegrationError) {
+          sendJson(res, err.statusCode, { error: err.message });
+          return;
+        }
+        if (err instanceof SyntaxError) {
+          sendJson(res, 400, { error: `Invalid JSON body: ${err.message}` });
+          return;
+        }
+        if (
+          err instanceof SchemaValidationError ||
+          (err instanceof Error &&
+            (err.name === 'ValidationError' || err.message.startsWith('Schema validation failed')))
+        ) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
     })();
@@ -917,15 +1554,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const displayHost = host === '0.0.0.0' ? 'localhost' : host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 
   return {
     host,
     port: actualPort,
-    url: `http://${host === '0.0.0.0' ? 'localhost' : host}:${actualPort}`,
+    url: `http://${displayHost}:${actualPort}`,
+    authToken: activeAuthToken,
     store,
     usageMonitor,
     resumeScheduler,
     async close() {
+      clearInterval(sseHeartbeatTimer);
       resumeScheduler.stop();
       for (const client of sseClients) {
         try {

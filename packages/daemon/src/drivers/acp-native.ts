@@ -16,7 +16,11 @@ import {
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
+
+const DEFAULT_RPC_TIMEOUT_MS = 60_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * Tier-1 Universal ACP Native Driver (JSON-RPC 2.0 over stdio).
@@ -65,21 +69,54 @@ export class AcpNativeDriver implements AgentDriver {
   }
 
   private writeJson(obj: Record<string, unknown>): void {
-    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed) return;
-    this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed || this.proc.child.stdin.writableEnded) return;
+    try {
+      this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch {
+      // Child stdin closed (EPIPE) — handled by error/exit listeners
+    }
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private rejectAllPending(err: Error): void {
+    for (const [, p] of this.pendingRpc) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pendingRpc.clear();
+  }
+
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  ): Promise<unknown> {
     const id = this.nextRpcId++;
     return new Promise((resolve, reject) => {
-      this.pendingRpc.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        const pending = this.pendingRpc.get(id);
+        if (!pending) return;
+        this.pendingRpc.delete(id);
+        pending.reject(new Error(`ACP RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingRpc.set(id, { resolve, reject, timer });
       this.writeJson({ jsonrpc: '2.0', id, method, params });
     });
   }
 
   public async startSession(config: DriverSessionConfig): Promise<{ vendorSessionId?: string }> {
     this.config = config;
-    const args = config.args && config.args.length > 0 ? config.args : ['acp'];
+    const customArgs = config.args ?? [];
+    const isMockScript = customArgs.some((a) => /\.(mjs|cjs|js|ts)$/.test(a));
+    let args: string[];
+    if (isMockScript) {
+      args = [...customArgs];
+    } else if (customArgs.length === 0) {
+      args = ['acp'];
+    } else if (customArgs.some((a) => a === 'acp' || a === '--acp')) {
+      args = [...customArgs];
+    } else {
+      args = ['acp', ...customArgs];
+    }
 
     this.proc = this.supervisor.spawnManaged({
       command: config.binary,
@@ -89,29 +126,52 @@ export class AcpNativeDriver implements AgentDriver {
       attemptId: config.attemptId,
       driver: this.driverKind,
       extraEnv: config.extraEnv,
-      isolatedConfigDir: ProcessSupervisor.defaultIsolatedConfigDir(config.taskId, config.attemptId),
+    });
+    this.proc.child.stdin?.on('error', () => {});
+    this.proc.child.stderr?.on('data', () => {
+      // Drain stderr so pipe buffer never stalls child process
+    });
+
+    this.proc.child.once('error', (err: NodeJS.ErrnoException) => {
+      this.rejectAllPending(err);
+      this.emit({
+        type: 'attempt.ended',
+        reason: 'error',
+        headCommit: config.baseCommit,
+        error: {
+          code: err.code ?? 'SPAWN_ERROR',
+          message: err.message || `Failed to spawn ACP binary "${config.binary}"`,
+        },
+      });
     });
 
     if (this.proc.child.stdout) {
       this.rl = readline.createInterface({ input: this.proc.child.stdout, crlfDelay: Infinity });
       this.rl.on('line', (line) => {
-        void this.handleLine(line);
+        this.handleLine(line).catch((err) => {
+          this.emit({
+            type: 'attempt.ended',
+            reason: 'error',
+            headCommit: config.baseCommit,
+            error: {
+              code: 'DRIVER_LINE_ERROR',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        });
       });
     }
 
     this.proc.child.once('exit', (code) => {
-      for (const [, p] of this.pendingRpc) {
-        p.reject(new Error(`ACP process exited prematurely with code ${code ?? 'null'}`));
-      }
-      this.pendingRpc.clear();
+      this.rejectAllPending(new Error(`ACP process exited prematurely with code ${code ?? 'null'}`));
     });
 
-    // 1. ACP initialize handshake
+    // 1. ACP initialize handshake — truthfully advertise only implemented capabilities
     await this.sendRequest('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
-        terminal: true,
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
       },
       clientInfo: { name: 'software-factory', version: '0.1.0' },
     });
@@ -128,6 +188,24 @@ export class AcpNativeDriver implements AgentDriver {
     })) as Record<string, unknown>;
 
     this.vendorSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : makeId('acp');
+
+    // 3. Only call session/set_model if the agent explicitly advertises model selection
+    if (config.model && sessionRes.models && typeof sessionRes.models === 'object') {
+      try {
+        await this.sendRequest(
+          'session/set_model',
+          { sessionId: this.vendorSessionId, modelId: config.model },
+          5_000,
+        );
+      } catch {
+        // Agent rejected or timed out on model switch — do not crash session start
+        console.warn(`[acp-native] Agent did not apply requested model "${config.model}"`);
+      }
+    } else if (config.model) {
+      console.warn(
+        `[acp-native] Requested model "${config.model}" was not applied because ACP agent did not advertise model selection.`,
+      );
+    }
 
     this.emit({
       type: 'attempt.started',
@@ -154,10 +232,14 @@ export class AcpNativeDriver implements AgentDriver {
     for (const fn of this.listeners) fn(saved);
 
     try {
-      const res = (await this.sendRequest('session/prompt', {
-        sessionId: this.vendorSessionId,
-        prompt: [{ type: 'text', text: prompt }],
-      })) as Record<string, unknown>;
+      const res = (await this.sendRequest(
+        'session/prompt',
+        {
+          sessionId: this.vendorSessionId,
+          prompt: [{ type: 'text', text: prompt }],
+        },
+        DEFAULT_PROMPT_TIMEOUT_MS,
+      )) as Record<string, unknown>;
 
       if (this.turnTextBuffer.length > 0) {
         this.emit({
@@ -220,6 +302,7 @@ export class AcpNativeDriver implements AgentDriver {
   public async stop(): Promise<void> {
     this.rl?.close();
     this.rl = null;
+    this.rejectAllPending(new Error('AcpNativeDriver stopped'));
     if (this.proc) {
       await this.proc.killTree();
       this.proc = null;
@@ -240,6 +323,7 @@ export class AcpNativeDriver implements AgentDriver {
     if (msg.id !== undefined && !msg.method) {
       const pending = this.pendingRpc.get(Number(msg.id));
       if (!pending) return;
+      clearTimeout(pending.timer);
       this.pendingRpc.delete(Number(msg.id));
       if (msg.error) {
         const errObj = msg.error as Record<string, unknown>;
@@ -407,8 +491,14 @@ export class AcpNativeDriver implements AgentDriver {
     });
 
     const allowed = decision.decision === 'allow_once' || decision.decision === 'allow_task';
-    const allowOpt = options.find((o) => String(o.kind ?? o.optionId ?? '').includes('allow'));
-    const denyOpt = options.find((o) => String(o.kind ?? o.optionId ?? '').includes('reject') || String(o.kind ?? '').includes('deny'));
+    const allowOpt = options.find((o) => {
+      const val = String(o.kind ?? o.optionId ?? '').toLowerCase();
+      return /^allow($|[_-])/.test(val);
+    });
+    const denyOpt = options.find((o) => {
+      const val = String(o.kind ?? o.optionId ?? '').toLowerCase();
+      return /^(reject|deny|disallow)($|[_-])/.test(val);
+    });
 
     this.writeJson({
       jsonrpc: '2.0',

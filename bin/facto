@@ -16,11 +16,21 @@ find_node() {
       return 0
     fi
   done
-  echo "Error: Node.js >= 22.18 is required to run Facto." >&2
+  echo "Error: Node.js >= 22.18.0 is required to run Facto." >&2
   exit 1
 }
 
 NODE_BIN="$(find_node)"
+if ! "$NODE_BIN" -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) {
+    console.error(`Error: Node.js >= 22.18.0 is required to run Facto (found v${process.versions.node}).`);
+    process.exit(1);
+  }
+'; then
+  exit 1
+fi
+
 NODE_DIR="$(dirname "$NODE_BIN")"
 export PATH="$NODE_DIR:$PATH"
 exec "$NODE_BIN" --no-warnings "$ROOT_DIR/packages/cli/src/main.ts" "$@"

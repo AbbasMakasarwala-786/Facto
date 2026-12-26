@@ -1,5 +1,7 @@
 # 07 — Orchestration, PM Memory, Orca Patterns & Hard Failure Modes
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** **Shipped in `v0.1.0`:** zero-dep Node.js >= 22.18 TypeScript monorepo (`node:sqlite` WAL + FTS5, zero npm dependencies), structured drivers (`agy-native`, `claude-native`, `codex-native`, `acp-native`), Zero-LLM Quota Relay + `HANDOFF.md` + auto-resume scheduler, `PmRouter` firewall/dedup/suspend-on-escalate, immutable SQLite `pipeline_versions` with Tarjan cycle guard, hardened git flags, protected control-file denylist, `-pgid` teardown, and Serialized Merge Queue. **`[Roadmap]` (not yet built):** `sqlite-vec`/RRF semantic recall, bi-temporal cascade sweeps, Dreaming consolidation, Voice-to-Taste, Playwright UAT & Design Mode, `node-pty` fallback, Tier-2 Docker/MicroVM sandbox, Post-Deploy Grafana/Sentry Sentinel, Mobile PWA/E2EE relay, and Fastify/Hono/React 19/Vite/Tailwind v4 migration.
+
 > Reconciles [02-architecture.md](./02-architecture.md) and [05-open-questions.md](./05-open-questions.md) with deep 2025–2026 research across Letta/MemFS, Zep/Graphiti, STALE/Raw-RAG, Orca ADE, Zed ACP, Claude Code `stream-json`, Codex `app-server`, and real-world multi-agent failure modes.
 
 ---

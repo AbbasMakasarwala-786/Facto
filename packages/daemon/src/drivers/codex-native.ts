@@ -17,7 +17,10 @@ import {
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
+
+const DEFAULT_RPC_TIMEOUT_MS = 60_000;
 
 /**
  * Tier-1 Native Driver for OpenAI Codex CLI (`codex app-server --listen stdio://`).
@@ -70,21 +73,60 @@ export class CodexNativeDriver implements AgentDriver {
   }
 
   private writeFrame(obj: Record<string, unknown>): void {
-    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed) return;
-    this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed || this.proc.child.stdin.writableEnded) return;
+    try {
+      this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch {
+      // Child stdin closed (EPIPE) — handled by error/exit listeners
+    }
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private rejectAllPending(err: Error): void {
+    for (const [, p] of this.pendingRpc) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pendingRpc.clear();
+  }
+
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  ): Promise<unknown> {
     const id = this.nextRpcId++;
     return new Promise((resolve, reject) => {
-      this.pendingRpc.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        const pending = this.pendingRpc.get(id);
+        if (!pending) return;
+        this.pendingRpc.delete(id);
+        pending.reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingRpc.set(id, { resolve, reject, timer });
       this.writeFrame({ id, method, params });
     });
   }
 
   public async startSession(config: DriverSessionConfig): Promise<{ vendorSessionId?: string }> {
     this.config = config;
-    const args = config.args && config.args.length > 0 ? config.args : ['app-server', '--listen', 'stdio://'];
+    const customArgs = config.args ?? [];
+    const isMockScript = customArgs.some((a) => /\.(mjs|cjs|js|ts)$/.test(a));
+
+    let args: string[];
+    if (isMockScript) {
+      args = [...customArgs];
+    } else {
+      args = ['app-server', '--listen', 'stdio://'];
+      for (let i = 0; i < customArgs.length; i++) {
+        const flag = customArgs[i]!;
+        if (flag === 'app-server') continue;
+        if (flag === '--listen') {
+          i++; // skip duplicate --listen value
+          continue;
+        }
+        args.push(flag);
+      }
+    }
 
     this.proc = this.supervisor.spawnManaged({
       command: config.binary,
@@ -94,26 +136,59 @@ export class CodexNativeDriver implements AgentDriver {
       attemptId: config.attemptId,
       driver: this.driverKind,
       extraEnv: config.extraEnv,
-      isolatedConfigDir: ProcessSupervisor.defaultIsolatedConfigDir(config.taskId, config.attemptId),
+    });
+    this.proc.child.stdin?.on('error', () => {});
+    this.proc.child.stderr?.on('data', () => {
+      // Drain stderr so pipe buffer never stalls child process
+    });
+
+    this.proc.child.once('error', (err: NodeJS.ErrnoException) => {
+      this.rejectAllPending(err);
+      this.emit({
+        type: 'attempt.ended',
+        reason: 'error',
+        headCommit: config.baseCommit,
+        error: {
+          code: err.code ?? 'SPAWN_ERROR',
+          message: err.message || `Failed to spawn Codex binary "${config.binary}"`,
+        },
+      });
+      this.finishTurn();
     });
 
     if (this.proc.child.stdout) {
       this.rl = readline.createInterface({ input: this.proc.child.stdout, crlfDelay: Infinity });
       this.rl.on('line', (line) => {
-        void this.handleLine(line);
+        this.handleLine(line).catch((err) => {
+          this.emit({
+            type: 'attempt.ended',
+            reason: 'error',
+            headCommit: config.baseCommit,
+            error: {
+              code: 'DRIVER_LINE_ERROR',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+          this.finishTurn();
+        });
       });
     }
 
     this.proc.child.once('exit', (code) => {
-      for (const [, p] of this.pendingRpc) {
-        p.reject(new Error(`Codex app-server exited with code ${code ?? 'null'}`));
-      }
-      this.pendingRpc.clear();
+      this.rejectAllPending(new Error(`Codex app-server exited with code ${code ?? 'null'}`));
       if (this.turnResolver) {
-        const resolve = this.turnResolver;
-        this.turnResolver = null;
-        this.activeTurnId = null;
-        resolve();
+        if (code !== 0) {
+          this.emit({
+            type: 'attempt.ended',
+            reason: 'error',
+            headCommit: config.baseCommit,
+            error: {
+              code: 'PROCESS_EXIT',
+              message: `Codex app-server exited with code ${code ?? 'null'}`,
+            },
+          });
+        }
+        this.finishTurn();
       }
     });
 
@@ -160,17 +235,33 @@ export class CodexNativeDriver implements AgentDriver {
       return;
     }
 
+    // Guard against silently overwriting a prior unresolved turnResolver
+    if (this.turnResolver) {
+      await new Promise<void>((resolve) => {
+        const prev = this.turnResolver;
+        this.turnResolver = () => {
+          prev?.();
+          resolve();
+        };
+      });
+    }
+
     this.turnTextBuffer = '';
     const turnDone = new Promise<void>((resolve) => {
       this.turnResolver = resolve;
     });
 
-    const startRes = (await this.sendRequest('turn/start', {
-      threadId: this.threadId,
-      input: [{ type: 'text', text: prompt }],
-    })) as Record<string, unknown>;
-    const turnObj = (startRes.turn ?? startRes) as Record<string, unknown>;
-    this.activeTurnId = String(turnObj.id ?? makeId('turn'));
+    try {
+      const startRes = (await this.sendRequest('turn/start', {
+        threadId: this.threadId,
+        input: [{ type: 'text', text: prompt }],
+      })) as Record<string, unknown>;
+      const turnObj = (startRes.turn ?? startRes) as Record<string, unknown>;
+      this.activeTurnId = String(turnObj.id ?? makeId('turn'));
+    } catch (err) {
+      this.finishTurn();
+      throw err;
+    }
 
     await turnDone;
   }
@@ -194,16 +285,12 @@ export class CodexNativeDriver implements AgentDriver {
   public async stop(): Promise<void> {
     this.rl?.close();
     this.rl = null;
+    this.rejectAllPending(new Error('CodexNativeDriver stopped'));
     if (this.proc) {
       await this.proc.killTree();
       this.proc = null;
     }
-    if (this.turnResolver) {
-      const resolve = this.turnResolver;
-      this.turnResolver = null;
-      this.activeTurnId = null;
-      resolve();
-    }
+    this.finishTurn();
   }
 
   private async handleLine(line: string): Promise<void> {
@@ -220,6 +307,7 @@ export class CodexNativeDriver implements AgentDriver {
     if (msg.id !== undefined && !msg.method) {
       const pending = this.pendingRpc.get(Number(msg.id));
       if (!pending) return;
+      clearTimeout(pending.timer);
       this.pendingRpc.delete(Number(msg.id));
       if (msg.error) {
         const errObj = msg.error as Record<string, unknown>;
@@ -333,7 +421,7 @@ export class CodexNativeDriver implements AgentDriver {
       const errObj = (params.error ?? params) as Record<string, unknown>;
       const codexInfo = String(errObj.codexErrorInfo ?? 'CODEX_ERROR');
       const willRetry = Boolean(params.willRetry ?? errObj.willRetry);
-      const isQuota = /rateLimit|usageLimit|contextWindow/i.test(codexInfo);
+      const isQuota = /rateLimit|usageLimit|insufficientQuota/i.test(codexInfo);
 
       if (isQuota) {
         const msgText = String(errObj.message ?? codexInfo);

@@ -73,7 +73,57 @@ function extractSymbolsAndImports(ext: string, content: string): { symbols: stri
   };
 }
 
-function walkFiles(root: string, relBase = ''): string[] {
+function loadTopLevelGitignore(root: string): { ignoredNames: Set<string>; ignoredPrefixes: string[]; ignoredPatterns: RegExp[] } {
+  const ignoredNames = new Set<string>();
+  const ignoredPrefixes: string[] = [];
+  const ignoredPatterns: RegExp[] = [];
+  const giPath = path.join(root, '.gitignore');
+  if (!fs.existsSync(giPath)) return { ignoredNames, ignoredPrefixes, ignoredPatterns };
+
+  let raw = '';
+  try {
+    raw = fs.readFileSync(giPath, 'utf8');
+  } catch {
+    return { ignoredNames, ignoredPrefixes, ignoredPatterns };
+  }
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
+    const clean = trimmed.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!clean) continue;
+    if (!clean.includes('/') && !clean.includes('*') && !clean.includes('?')) {
+      ignoredNames.add(clean);
+    } else if (!clean.includes('*') && !clean.includes('?')) {
+      ignoredPrefixes.push(clean);
+    } else {
+      const escaped = clean
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '(?:.+/)?')
+        .replace(/\*\*/g, '.*')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\?/g, '[^/]');
+      ignoredPatterns.push(new RegExp(`^(?:.+/)?${escaped}(?:/.*)?$`));
+    }
+  }
+  return { ignoredNames, ignoredPrefixes, ignoredPatterns };
+}
+
+function isIgnoredByGitignore(
+  name: string,
+  rel: string,
+  gi: { ignoredNames: Set<string>; ignoredPrefixes: string[]; ignoredPatterns: RegExp[] },
+): boolean {
+  if (gi.ignoredNames.has(name)) return true;
+  if (gi.ignoredPrefixes.some((p) => rel === p || rel.startsWith(`${p}/`))) return true;
+  return gi.ignoredPatterns.some((rx) => rx.test(rel));
+}
+
+function walkFiles(
+  root: string,
+  gi: { ignoredNames: Set<string>; ignoredPrefixes: string[]; ignoredPatterns: RegExp[] },
+  relBase = '',
+): string[] {
   const out: string[] = [];
   const fullDir = relBase ? path.join(root, relBase) : root;
   let entries: fs.Dirent[];
@@ -86,8 +136,9 @@ function walkFiles(root: string, relBase = ''): string[] {
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) continue;
     const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (isIgnoredByGitignore(entry.name, rel, gi)) continue;
     if (entry.isDirectory()) {
-      out.push(...walkFiles(root, rel));
+      out.push(...walkFiles(root, gi, rel));
     } else if (entry.isFile() && CODE_EXTS.has(path.extname(entry.name))) {
       out.push(rel);
     }
@@ -96,19 +147,23 @@ function walkFiles(root: string, relBase = ''): string[] {
 }
 
 /**
- * Generates a compact, deterministic (<2k token) Repo Map cached in SQLite by (rel_path, mtime, size)
+ * Generates a compact, deterministic (<2k token) Repo Map cached in SQLite by (project_id, rel_path, mtime, size)
  * and ranked by in-degree import centrality (Personalized PageRank approximation).
  */
 export function buildRepoMap(
   repoRoot: string,
   store?: FactoryStore,
-  opts?: { maxTokens?: number; focusPaths?: string[] },
+  opts?: { maxTokens?: number; focusPaths?: string[]; projectId?: string },
 ): RepoMapResult {
   const maxTokens = opts?.maxTokens ?? 1800;
   const maxChars = maxTokens * 4;
-  const focusSet = new Set((opts?.focusPaths ?? []).map((p) => p.replace(/^\.\//, '')));
+  const projectId = opts?.projectId ?? '';
+  const focusPrefixes = (opts?.focusPaths ?? [])
+    .map((p) => p.replace(/^\.\//, '').replace(/\*\*.*$/, '').replace(/\*.*$/, '').trim())
+    .filter((p) => p.length > 0 && p !== '/');
 
-  const files = walkFiles(repoRoot);
+  const gi = loadTopLevelGitignore(repoRoot);
+  const files = walkFiles(repoRoot, gi);
   const parsed: Array<{ relPath: string; symbols: string[]; imports: string[] }> = [];
   let cacheHits = 0;
 
@@ -122,7 +177,7 @@ export function buildRepoMap(
     }
     if (stat.size > 256_000) continue; // Skip huge bundled files
 
-    const cached = store?.getRepoMapCacheEntry(relPath);
+    const cached = store?.getRepoMapCacheEntry(relPath, projectId);
     if (cached && cached.mtimeMs === Math.floor(stat.mtimeMs) && cached.sizeBytes === stat.size) {
       cacheHits++;
       parsed.push({ relPath, symbols: cached.symbols, imports: cached.imports });
@@ -132,6 +187,7 @@ export function buildRepoMap(
     const content = fs.readFileSync(abs, 'utf8');
     const extracted = extractSymbolsAndImports(path.extname(relPath), content);
     store?.saveRepoMapCacheEntry({
+      projectId,
       relPath,
       mtimeMs: Math.floor(stat.mtimeMs),
       sizeBytes: stat.size,
@@ -141,15 +197,24 @@ export function buildRepoMap(
     parsed.push({ relPath, symbols: extracted.symbols, imports: extracted.imports });
   }
 
-  // Compute in-degree centrality + focus boost
+  // O(N) basename lookup index for in-degree centrality
+  const byBaseName = new Map<string, string[]>();
+  for (const item of parsed) {
+    const candBase = path.basename(item.relPath).replace(/\.[a-z]+$/, '');
+    const list = byBaseName.get(candBase);
+    if (list) list.push(item.relPath);
+    else byBaseName.set(candBase, [item.relPath]);
+  }
+
   const inDegree = new Map<string, number>();
   for (const item of parsed) {
     for (const imp of item.imports) {
       const baseName = path.basename(imp).replace(/\.[a-z]+$/, '');
-      for (const candidate of parsed) {
-        const candBase = path.basename(candidate.relPath).replace(/\.[a-z]+$/, '');
-        if (candBase === baseName && candidate.relPath !== item.relPath) {
-          inDegree.set(candidate.relPath, (inDegree.get(candidate.relPath) ?? 0) + 1);
+      const targets = byBaseName.get(baseName);
+      if (!targets) continue;
+      for (const targetRel of targets) {
+        if (targetRel !== item.relPath) {
+          inDegree.set(targetRel, (inDegree.get(targetRel) ?? 0) + 1);
         }
       }
     }
@@ -158,7 +223,7 @@ export function buildRepoMap(
   const ranked: RepoMapEntry[] = parsed
     .map((item) => {
       const degree = inDegree.get(item.relPath) ?? 0;
-      const focusBoost = [...focusSet].some((f) => item.relPath.startsWith(f.replace(/\*\*.*$/, ''))) ? 10 : 0;
+      const focusBoost = focusPrefixes.some((p) => item.relPath.startsWith(p)) ? 10 : 0;
       const symBoost = Math.min(item.symbols.length, 6) * 0.25;
       return {
         ...item,

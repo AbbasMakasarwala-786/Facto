@@ -1,5 +1,7 @@
 # 05 — Open Questions & Brainstorming Topics
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** Tracks settled and open architectural questions. **Settled & shipped in `v0.1.0`:** zero-dep Node.js >= 22.18 TypeScript monorepo using built-in `node:sqlite` (WAL + FTS5), Tier-1 local isolation (worktrees, path/hook guards, sanitized env), loopback `127.0.0.1:4310` default with CSPRNG pairing token on `0.0.0.0`, and Zero-YAML Visual Workflow Studio (`zazen_factory` 6-stage default). **`[Roadmap]` / still open:** Tier-2 Docker/MicroVM sandbox + secret proxy, `sqlite-vec`/RRF & Dreaming, PM meeting ingestion, Mobile PWA/E2EE relay & Voice-to-Taste, Playwright UAT, Post-Deploy Grafana/Sentry Sentinel, `node-pty`, React/Vite migration, and Windows support.
+
 > Unresolved design, product, and technical choices to align on before writing production code.
 
 ---

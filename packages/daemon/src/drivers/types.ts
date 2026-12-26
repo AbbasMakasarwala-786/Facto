@@ -87,18 +87,55 @@ export function buildEnvelope(
 
 export function extractCandidatePaths(input: Record<string, unknown>): string[] {
   const paths: string[] = [];
-  for (const key of ['file_path', 'filePath', 'path', 'target_file', 'targetFile', 'filename']) {
-    const val = input[key];
-    if (typeof val === 'string' && val.trim()) paths.push(val.trim());
+  const seen = new Set<string>();
+  const addPath = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    let val = raw.trim();
+    if (!val) return;
+    if (val.startsWith('file://')) {
+      try {
+        val = decodeURIComponent(val.slice('file://'.length));
+      } catch {
+        val = val.slice('file://'.length);
+      }
+    }
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      paths.push(val);
+    }
+  };
+
+  for (const key of [
+    'file_path',
+    'filePath',
+    'path',
+    'target_file',
+    'targetFile',
+    'filename',
+    'target',
+    'dest',
+    'uri',
+    'new_path',
+    'AbsolutePath',
+    'TargetFile',
+  ]) {
+    addPath(input[key]);
   }
-  const files = input.files;
-  if (Array.isArray(files)) {
-    for (const f of files) {
-      if (typeof f === 'string' && f.trim()) paths.push(f.trim());
-      else if (f && typeof f === 'object' && typeof (f as Record<string, unknown>).path === 'string') {
-        paths.push(String((f as Record<string, unknown>).path));
+
+  for (const arrKey of ['files', 'paths', 'changes']) {
+    const arr = input[arrKey];
+    if (!Array.isArray(arr)) continue;
+    for (const entry of arr) {
+      if (typeof entry === 'string') {
+        addPath(entry);
+      } else if (entry && typeof entry === 'object') {
+        const obj = entry as Record<string, unknown>;
+        for (const k of ['path', 'file_path', 'filePath', 'new_path', 'target', 'dest', 'uri']) {
+          addPath(obj[k]);
+        }
       }
     }
   }
+
   return paths;
 }

@@ -1,5 +1,7 @@
 # 01 — Vision & Problems We Are Solving
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** Describes both shipped foundations and long-term goals. **Shipped in `v0.1.0` (macOS & Ubuntu/Linux):** local daemon (`127.0.0.1:4310`), 6-stage Zero-YAML Visual Workflow Studio, structured CLI drivers (`agy`, `claude`, `codex`, `opencode`, `gemini`), isolated git worktrees & ports, 0-Token Pre-Gate, Serialized Merge Queue, Quota Relay + Auto-Resume, SQLite FTS5 memory, and GitHub/Jira integrations. **`[Roadmap]`:** Tier-2 Docker/MicroVM sandbox + secret proxy, `sqlite-vec`/RRF & Dreaming, Voice-to-Taste, Playwright UAT, Post-Deploy Grafana/Sentry Sentinel, Mobile PWA/E2EE relay, `node-pty`, Windows support, and React/Vite migration. See [`../README.md`](../README.md) for exact current status.
+
 ## What We Are Building
 
 An **open-source, local-first Software Factory** that turns fragmented terminal-based coding agents (`Claude Code`, `Codex`, `OpenCode`, `Gemini CLI`, `Antigravity / agy`, and any ACP-compatible CLI) into a single, customizable, self-learning SDLC assembly line — accessible from **Desktop/Web**, **Mobile**, and **Remote VM / Local CLI**.
