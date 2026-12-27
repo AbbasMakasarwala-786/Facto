@@ -16,6 +16,24 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-181C22.svg" alt="macOS and Ubuntu/Linux" />
 </p>
 
+<p align="center">
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-34D399.svg" alt="PRs Welcome" /></a>
+  <a href="https://github.com/AbbasMakasarwala-786/Facto/stargazers"><img src="https://img.shields.io/github/stars/AbbasMakasarwala-786/Facto?style=flat&color=34D399" alt="GitHub Stars" /></a>
+</p>
+
+<p align="center">
+  <img src="assets/launch/01-hero-overview.jpg" alt="Facto — Local-First Software Factory" width="900" />
+</p>
+
+<p align="center">
+  <img src="assets/launch/02-workflow-studio.jpg" alt="Visual Workflow Studio" width="445" />
+  <img src="assets/launch/03-quota-relay.jpg" alt="Quota Relay & Auto-Resume" width="445" />
+</p>
+<p align="center">
+  <img src="assets/launch/04-gates-and-review.jpg" alt="0-Token Gates & Parallel Review" width="445" />
+  <img src="assets/launch/05-connectors-and-security.jpg" alt="Connectors & Local Security" width="445" />
+</p>
+
 ---
 
 ## Why Facto
@@ -138,7 +156,8 @@ The planning docs in [`docs/`](docs/) describe a broader long-term vision. These
 - **Post-Deploy Sentinel** (Grafana, Prometheus, Sentry health watchers & auto-incident tasks)
 - **Mobile PWA**, push notifications, Voice-to-Taste steering, and E2EE remote WebSocket relay
 - **`pty-fallback`** driver (`node-pty`) for legacy interactive TUIs
-- **Windows** platform support
+- **Electron desktop apps** for **macOS and Windows** (system tray, native repo picker, signed installers, auto-updates)
+- **Windows** platform support for CLI detection, worktrees, and process teardown
 - **React / Vite** frontend migration (current UI is zero-build vanilla HTML/CSS/JS)
 - Optional **cloud account / team sync**
 
@@ -152,6 +171,13 @@ The planning docs in [`docs/`](docs/) describe a broader long-term vision. These
 | `packages/cli` | Local CLI (`facto up`, `doctor`, `init`, `status`, `worktrees`, `run`) |
 
 Living design and architecture specs live in [`docs/`](docs/) and [`DESIGN.md`](DESIGN.md). See [`CHANGELOG.md`](CHANGELOG.md) and [`SECURITY.md`](SECURITY.md) for release history and security details.
+
+## Contributing & Community (`v0.1.0`)
+
+**Facto `v0.1.0`** is our first open-source release — built in the open and welcoming contributions from the community.
+
+- If Facto saves you time or work across coding CLIs, **give the repo a star on GitHub** to help others find it!
+- Want to jump in? Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup, PR guidelines, and high-impact areas where help is most welcome — including **Electron desktop apps (macOS & Windows)**, **Windows CLI/worktree support**, **real MCP injection**, **CLI driver testing**, **UI/E2E tests**, and **docs**.
 
 ## License
 
