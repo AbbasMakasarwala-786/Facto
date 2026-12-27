@@ -137,8 +137,10 @@ export class PmRouter {
     }
 
     // 4. Scoped Active Product Memory Retrieval + Grounding Score
+    // Fetch a generous candidate pool before filtering by tier so product rules
+    // are never dropped behind >6 higher-ranked other-tier cards.
     const hits = this.store
-      .searchActiveMemories(req.question, req.projectId, 6)
+      .searchActiveMemories(req.question, req.projectId, 50)
       .filter((m) => m.tier === 'product');
 
     const best = hits[0];
@@ -256,6 +258,14 @@ export class PmRouter {
     answer: string;
     saveToProductMemory?: boolean;
   }): { memoryCard: MemoryCard | null } {
+    const existing = this.store.getEscalation(input.escalationId);
+    if (!existing) {
+      throw new Error(`Escalation "${input.escalationId}" not found.`);
+    }
+    if (existing.status !== 'open') {
+      throw new Error(`Escalation "${input.escalationId}" is already ${existing.status}.`);
+    }
+
     this.store.resolveEscalation(input.escalationId, {
       answer: input.answer,
       savedToMemory: input.saveToProductMemory !== false,

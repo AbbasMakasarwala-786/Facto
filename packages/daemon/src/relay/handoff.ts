@@ -36,6 +36,28 @@ export interface SerializedHandoff {
  * 2. Synthesizes canonical HandoffPacket + Markdown (including "Tried & Failed")
  * 3. Writes `.factory/handoffs/<taskId>/<handoffId>.{md,json}` + SQLite record
  */
+export function sanitizeTaskIdForPath(taskId: string): string {
+  const trimmed = String(taskId ?? '').trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('..') || /[/\\]/.test(trimmed)) {
+    throw new Error(`Invalid taskId for handoff path: "${taskId}"`);
+  }
+  const safe = trimmed.replace(/[^a-zA-Z0-9._-]/g, '-');
+  if (!safe || safe === '.' || safe === '..' || safe.includes('..')) {
+    throw new Error(`Invalid taskId for handoff path: "${taskId}"`);
+  }
+  return safe;
+}
+
+function atomicWriteFileSync(targetPath: string, content: string): void {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function escapeMarkdownFences(text: string): string {
+  return String(text).replace(/```/g, '``\\`');
+}
+
 export class HandoffSerializer {
   private readonly repoRoot: string;
   private readonly worktrees: WorktreeManager;
@@ -91,16 +113,21 @@ export class HandoffSerializer {
     });
 
     const markdown = renderHandoffMarkdown(packet);
-    const dir = path.join(this.repoRoot, '.factory', 'handoffs', input.task.id);
+    const handoffsRoot = path.resolve(this.repoRoot, '.factory', 'handoffs');
+    const safeTaskId = sanitizeTaskIdForPath(input.task.id);
+    const dir = path.resolve(handoffsRoot, safeTaskId);
+    if (!dir.startsWith(`${handoffsRoot}${path.sep}`)) {
+      throw new Error(`Handoff path escapes handoffs directory for taskId: "${input.task.id}"`);
+    }
     fs.mkdirSync(dir, { recursive: true });
 
     const markdownPath = path.join(dir, `${handoffId}.md`);
     const jsonPath = path.join(dir, `${handoffId}.json`);
     const latestPath = path.join(dir, 'HANDOFF.md');
 
-    fs.writeFileSync(markdownPath, markdown, 'utf8');
-    fs.writeFileSync(latestPath, markdown, 'utf8');
-    fs.writeFileSync(jsonPath, `${JSON.stringify(packet, null, 2)}\n`, 'utf8');
+    atomicWriteFileSync(markdownPath, markdown);
+    atomicWriteFileSync(latestPath, markdown);
+    atomicWriteFileSync(jsonPath, `${JSON.stringify(packet, null, 2)}\n`);
 
     this.store.saveHandoff(packet, markdownPath);
 
@@ -126,11 +153,11 @@ export function renderHandoffMarkdown(p: HandoffPacket): string {
     for (const ac of p.acceptanceCriteria) lines.push(`  - ${ac}`);
   }
 
-  lines.push('', `## 2. Exact Workspace State (Git Ground Truth)`, '```text', p.changedFilesStat, '```');
+  lines.push('', `## 2. Exact Workspace State (Git Ground Truth)`, '```text', escapeMarkdownFences(p.changedFilesStat), '```');
 
   if (p.recentActions.length > 0) {
     lines.push('- Recent Tool Actions:');
-    p.recentActions.forEach((act, idx) => lines.push(`  ${idx + 1}. ${act}`));
+    p.recentActions.forEach((act, idx) => lines.push(`  ${idx + 1}. ${escapeMarkdownFences(act)}`));
   }
 
   lines.push('', `## 3. Deterministic Verification Ledger`);
@@ -140,7 +167,7 @@ export function renderHandoffMarkdown(p: HandoffPacket): string {
     for (const c of p.checks) {
       lines.push(`- \`${c.command}\` (${c.name}): **${c.passed ? 'PASS' : 'FAIL'}** (exit ${c.exitCode})`);
       if (!c.passed && c.stderrExcerpt) {
-        lines.push('  ```text', `  ${c.stderrExcerpt.trim()}`, '  ```');
+        lines.push('  ```text', `  ${escapeMarkdownFences(c.stderrExcerpt.trim())}`, '  ```');
       }
     }
   }

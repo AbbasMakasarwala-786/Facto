@@ -31,6 +31,8 @@ export interface AgySessionOptions extends DriverSessionConfig {
  *  - `{"event":"result","result":{"status":"SUCCESS","response":...,"usage":...}}`
  * Supports multi-turn continuity via `--conversation <id>` and real OS process-group isolation.
  */
+const MAX_SAFE_ARGV_PROMPT_BYTES = 100 * 1024; // Stay safely under Linux MAX_ARG_STRLEN (~128 KB)
+
 export class AgyNativeDriver implements AgentDriver {
   public readonly driverKind = 'agy-native' as const;
   private readonly supervisor: ProcessSupervisor;
@@ -38,6 +40,7 @@ export class AgyNativeDriver implements AgentDriver {
   private readonly listeners = new Set<(event: CanonicalEventEnvelope) => void>();
 
   private config: AgySessionOptions | null = null;
+  private resolvedModel: string | undefined;
   private activeProc: ManagedProcess | null = null;
   private conversationId: string | undefined;
   private aborted = false;
@@ -61,7 +64,7 @@ export class AgyNativeDriver implements AgentDriver {
       kind: 'agent',
       driver: this.driverKind,
       agentName: this.config?.agentName ?? 'Antigravity (agy)',
-      model: this.config?.model,
+      model: this.resolvedModel ?? this.config?.model,
     };
   }
 
@@ -74,6 +77,7 @@ export class AgyNativeDriver implements AgentDriver {
 
   public async startSession(config: AgySessionOptions): Promise<{ vendorSessionId?: string }> {
     this.config = config;
+    this.resolvedModel = config.model;
     this.conversationId = config.resumeConversationId;
     this.aborted = false;
 
@@ -102,6 +106,20 @@ export class AgyNativeDriver implements AgentDriver {
     const savedUser = this.store.appendEvent(userEvent);
     for (const fn of this.listeners) fn(savedUser);
 
+    const promptBytes = Buffer.byteLength(prompt, 'utf8');
+    if (promptBytes > MAX_SAFE_ARGV_PROMPT_BYTES) {
+      this.emit({
+        type: 'attempt.ended',
+        reason: 'error',
+        headCommit: cfg.baseCommit,
+        error: {
+          code: 'PROMPT_TOO_LARGE',
+          message: `Prompt size (${promptBytes} bytes) exceeds safe argv limit (${MAX_SAFE_ARGV_PROMPT_BYTES} bytes) — reduce prompt/context size to prevent E2BIG.`,
+        },
+      });
+      return;
+    }
+
     // Build exact agy CLI arguments (note: --print=<prompt> avoids -p eating adjacent flags!)
     const args: string[] = [];
     if (cfg.args && cfg.args.length > 0 && cfg.args[0]?.endsWith('.mjs')) {
@@ -129,6 +147,7 @@ export class AgyNativeDriver implements AgentDriver {
       extraEnv: cfg.extraEnv,
     });
     this.activeProc = proc;
+    proc.child.stdin?.on('error', () => {});
 
     let assembledText = '';
     const stepTextByIndex = new Map<number, string>();
@@ -157,8 +176,8 @@ export class AgyNativeDriver implements AgentDriver {
 
       if (eventKind === 'init') {
         const initObj = (frame.init ?? {}) as Record<string, unknown>;
-        if (typeof initObj.model === 'string' && cfg) {
-          cfg.model = initObj.model;
+        if (typeof initObj.model === 'string' && initObj.model) {
+          this.resolvedModel = initObj.model;
         }
         return;
       }
@@ -305,9 +324,19 @@ export class AgyNativeDriver implements AgentDriver {
       if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
     });
 
+    let spawnError: NodeJS.ErrnoException | null = null;
     const exitCode = await new Promise<number | null>((resolve) => {
-      proc.child.once('close', (code) => resolve(code));
-      proc.child.once('error', () => resolve(1));
+      let settled = false;
+      const done = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(code);
+      };
+      proc.child.once('error', (err: NodeJS.ErrnoException) => {
+        spawnError = err;
+        done(null);
+      });
+      proc.child.once('close', (code) => done(code));
     });
 
     rl?.close();
@@ -318,6 +347,19 @@ export class AgyNativeDriver implements AgentDriver {
         type: 'attempt.ended',
         reason: 'interrupted',
         headCommit: cfg.baseCommit,
+      });
+      return;
+    }
+
+    if (spawnError) {
+      const errObj = spawnError as NodeJS.ErrnoException;
+      const code = errObj.code ?? 'SPAWN_ERROR';
+      const msg = errObj.message || `Failed to spawn agy binary "${cfg.binary}"`;
+      this.emit({
+        type: 'attempt.ended',
+        reason: 'error',
+        headCommit: cfg.baseCommit,
+        error: { code, message: msg.slice(0, 400) },
       });
       return;
     }

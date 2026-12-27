@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   CanonicalEventEnvelope,
   HandoffPacket,
+  McpConnectorSpec,
   MemoryCard,
+  SkillSpec,
   TaskSpec,
   TaskStatus,
 } from '../../../schemas/src/index.ts';
@@ -117,7 +119,16 @@ export class FactoryStore {
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+    `);
 
+    const row = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const currentVersion = Number(row?.user_version ?? 0);
+
+    // Ensure v1 base schema exists (safe/idempotent for existing v0 DBs like factory.db)
+    if (currentVersion < 1) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
         slug TEXT NOT NULL UNIQUE,
@@ -292,11 +303,13 @@ export class FactoryStore {
       );
 
       CREATE TABLE IF NOT EXISTS repo_map_cache (
-        rel_path TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL DEFAULT '',
+        rel_path TEXT NOT NULL,
         mtime_ms INTEGER NOT NULL,
         size_bytes INTEGER NOT NULL,
         symbols_json TEXT NOT NULL,
-        imports_json TEXT NOT NULL
+        imports_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, rel_path)
       );
 
       CREATE TABLE IF NOT EXISTS global_settings (
@@ -345,23 +358,86 @@ export class FactoryStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_quota_resume_status ON quota_resume_schedules(status, resume_at ASC);
-    `);
 
-    // Additive safe column migrations
-    try {
-      this.db.exec('ALTER TABLE projects ADD COLUMN pm_conversation_id TEXT');
-    } catch {
-      // Column already exists
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        instructions TEXT NOT NULL DEFAULT '',
+        source_path TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_connectors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        transport TEXT NOT NULL DEFAULT 'stdio',
+        command TEXT,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        url TEXT,
+        env_keys_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+        `);
+
+        // Additive safe column migrations for pre-existing v0 databases
+        const ensureCol = (table: string, col: string, ddl: string) => {
+          const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+          if (!cols.some((c) => c.name === col)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+          }
+        };
+        ensureCol('projects', 'pm_conversation_id', 'pm_conversation_id TEXT');
+        ensureCol('tasks', 'base_commit', 'base_commit TEXT');
+        ensureCol('tasks', 'vendor_conversation_id', 'vendor_conversation_id TEXT');
+
+        this.db.exec('PRAGMA user_version = 1');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
     }
-    try {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN base_commit TEXT');
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec('ALTER TABLE tasks ADD COLUMN vendor_conversation_id TEXT');
-    } catch {
-      // Column already exists
+
+    // v2: Ensure repo_map_cache is scoped by project_id (rebuild safely if upgrading legacy table)
+    const verAfterV1 = Number(
+      (this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0,
+    );
+    if (verAfterV1 < 2) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const cols = this.db.prepare('PRAGMA table_info(repo_map_cache)').all() as Array<{ name: string }>;
+        if (cols.length > 0 && !cols.some((c) => c.name === 'project_id')) {
+          this.db.exec(`
+            CREATE TABLE repo_map_cache_v2 (
+              project_id TEXT NOT NULL DEFAULT '',
+              rel_path TEXT NOT NULL,
+              mtime_ms INTEGER NOT NULL,
+              size_bytes INTEGER NOT NULL,
+              symbols_json TEXT NOT NULL,
+              imports_json TEXT NOT NULL,
+              PRIMARY KEY (project_id, rel_path)
+            );
+            INSERT OR REPLACE INTO repo_map_cache_v2 (project_id, rel_path, mtime_ms, size_bytes, symbols_json, imports_json)
+            SELECT '', rel_path, mtime_ms, size_bytes, symbols_json, imports_json FROM repo_map_cache;
+            DROP TABLE repo_map_cache;
+            ALTER TABLE repo_map_cache_v2 RENAME TO repo_map_cache;
+          `);
+        }
+        this.db.exec('PRAGMA user_version = 2');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
     }
   }
 
@@ -477,10 +553,23 @@ export class FactoryStore {
   }
 
   public deleteTask(taskId: string): void {
-    this.db.prepare('DELETE FROM escalations WHERE task_id = ?').run(taskId);
-    this.db.prepare('DELETE FROM task_events WHERE task_id = ?').run(taskId);
-    this.db.prepare('DELETE FROM worktree_leases WHERE task_id = ?').run(taskId);
-    this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM active_processes WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM handoffs WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM pending_approvals WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM ask_pm_log WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM cli_usage_ledger WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM quota_resume_schedules WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM escalations WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM task_events WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM worktree_leases WHERE task_id = ?').run(taskId);
+      this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public listTasks(): Array<{
@@ -512,7 +601,50 @@ export class FactoryStore {
 
   // ---- Monotonic Task Events ----
 
+  private capPayload(payload: CanonicalEventEnvelope['payload']): CanonicalEventEnvelope['payload'] {
+    if (payload.type !== 'diff.updated') return payload;
+    const MAX_DIFF_BYTES = 64 * 1024;
+    const raw = JSON.stringify(payload);
+    if (Buffer.byteLength(raw, 'utf8') <= MAX_DIFF_BYTES) return payload;
+
+    const files = Array.isArray(payload.files) ? payload.files : [];
+    const kept: typeof files = [];
+    let usedBytes = 256; // reserve room for envelope metadata + truncated flag
+    let truncated = false;
+
+    for (const file of files) {
+      const fJson = JSON.stringify(file);
+      const fBytes = Buffer.byteLength(fJson, 'utf8');
+      if (usedBytes + fBytes <= MAX_DIFF_BYTES) {
+        kept.push(file);
+        usedBytes += fBytes + 1;
+        continue;
+      }
+      const remaining = MAX_DIFF_BYTES - usedBytes - 180;
+      if (remaining > 200) {
+        const sliced = (file.unifiedDiff ?? '').slice(0, remaining);
+        const partial = {
+          ...file,
+          unifiedDiff: `${sliced}\n... [truncated to stay within 64 KB event limit]`,
+        };
+        if (usedBytes + Buffer.byteLength(JSON.stringify(partial), 'utf8') <= MAX_DIFF_BYTES) {
+          kept.push(partial);
+        }
+      }
+      truncated = true;
+      break;
+    }
+
+    if (kept.length < files.length) truncated = true;
+    return {
+      ...payload,
+      files: kept,
+      truncated,
+    } as CanonicalEventEnvelope['payload'];
+  }
+
   public appendEvent(event: CanonicalEventEnvelope): CanonicalEventEnvelope {
+    const safePayload = this.capPayload(event.payload);
     const stmt = this.db.prepare(`
       INSERT INTO task_events (
         event_id, task_id, stage_id, attempt_id, lane_id, actor_json, event_type, payload_json, ts
@@ -525,16 +657,16 @@ export class FactoryStore {
       event.attemptId,
       event.laneId,
       JSON.stringify(event.actor),
-      event.payload.type,
-      JSON.stringify(event.payload),
+      safePayload.type,
+      JSON.stringify(safePayload),
       event.ts,
     );
     const seq = Number(info.lastInsertRowid);
-    if (event.payload.type === 'telemetry.usage') {
-      const tokens = (event.payload.inputTokens ?? 0) + (event.payload.outputTokens ?? 0);
-      this.addTaskUsage(event.taskId, tokens, event.payload.costUsd ?? 0);
+    if (safePayload.type === 'telemetry.usage') {
+      const tokens = (safePayload.inputTokens ?? 0) + (safePayload.outputTokens ?? 0);
+      this.addTaskUsage(event.taskId, tokens, safePayload.costUsd ?? 0);
     }
-    return { ...event, seq };
+    return { ...event, payload: safePayload, seq };
   }
 
   public listEvents(taskId: string, afterSeq = 0): CanonicalEventEnvelope[] {
@@ -739,11 +871,11 @@ export class FactoryStore {
 
   public searchActiveMemories(query: string, projectId: string, limit = 10): MemoryCard[] {
     const safeQuery = query
-      .replace(/[^\w\s/-]/g, ' ')
+      .replace(/[^\p{L}\p{N}\s/-]/gu, ' ')
       .trim()
       .split(/\s+/)
       .filter(Boolean)
-      .map((term) => `"${term}"`)
+      .map((term) => `"${term.replace(/"/g, '')}"`)
       .join(' OR ');
 
     if (!safeQuery) return [];
@@ -1007,6 +1139,36 @@ export class FactoryStore {
       );
   }
 
+  public getEscalation(id: string): {
+    id: string;
+    taskId: string;
+    stageId: string;
+    kind: string;
+    glowKind: 'amber_decision' | 'indigo_gate' | 'rose_alert';
+    title: string;
+    promptMd: string;
+    status: string;
+    createdAt: string;
+    resolvedAt: string | null;
+  } | null {
+    const r = this.db.prepare('SELECT * FROM escalations WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      taskId: String(r.task_id),
+      stageId: String(r.stage_id),
+      kind: String(r.kind),
+      glowKind: String(r.glow_kind) as 'amber_decision' | 'indigo_gate' | 'rose_alert',
+      title: String(r.title),
+      promptMd: String(r.prompt_md),
+      status: String(r.status),
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    };
+  }
+
   public resolveEscalation(id: string, resolution: Record<string, unknown>): void {
     this.db
       .prepare("UPDATE escalations SET status = 'resolved', resolution_json = ?, resolved_at = ? WHERE id = ?")
@@ -1112,15 +1274,18 @@ export class FactoryStore {
 
   // ---- Repo Map Cache ----
 
-  public getRepoMapCacheEntry(relPath: string): {
+  public getRepoMapCacheEntry(
+    relPath: string,
+    projectId = '',
+  ): {
     mtimeMs: number;
     sizeBytes: number;
     symbols: string[];
     imports: string[];
   } | null {
     const r = this.db
-      .prepare('SELECT * FROM repo_map_cache WHERE rel_path = ?')
-      .get(relPath) as Record<string, unknown> | undefined;
+      .prepare('SELECT * FROM repo_map_cache WHERE project_id = ? AND rel_path = ?')
+      .get(projectId, relPath) as Record<string, unknown> | undefined;
     if (!r) return null;
     return {
       mtimeMs: Number(r.mtime_ms),
@@ -1131,6 +1296,7 @@ export class FactoryStore {
   }
 
   public saveRepoMapCacheEntry(entry: {
+    projectId?: string;
     relPath: string;
     mtimeMs: number;
     sizeBytes: number;
@@ -1139,10 +1305,11 @@ export class FactoryStore {
   }): void {
     this.db
       .prepare(`
-        INSERT OR REPLACE INTO repo_map_cache (rel_path, mtime_ms, size_bytes, symbols_json, imports_json)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO repo_map_cache (project_id, rel_path, mtime_ms, size_bytes, symbols_json, imports_json)
+        VALUES (?, ?, ?, ?, ?, ?)
       `)
       .run(
+        entry.projectId ?? '',
         entry.relPath,
         entry.mtimeMs,
         entry.sizeBytes,
@@ -1410,5 +1577,317 @@ export class FactoryStore {
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
+  }
+
+  // ---- Skills & MCP Connectors Registry ----
+
+  public ensureBuiltinCatalogs(): void {
+    const now = new Date().toISOString();
+    const skillCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as { c: number } | undefined)?.c ?? 0,
+    );
+    if (skillCount === 0) {
+      const builtinSkills: Array<Omit<SkillSpec, 'createdAt' | 'updatedAt'>> = [
+        {
+          id: 'repo-map',
+          name: 'Repo Map',
+          description: 'Read symbol-indexed repository map before exploring files.',
+          instructions: 'Inspect the provided Repo Map first to locate exact files and symbols before editing.',
+          tags: ['context', 'planning'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'memory-lookup',
+          name: 'Memory Lookup',
+          description: 'Honor verified Product, Taste, and Architecture memory rules.',
+          instructions: 'Check and follow all verified Product Memory and User Taste rules before proposing changes.',
+          tags: ['memory', 'pm'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'code-edit',
+          name: 'Surgical Code Edit',
+          description: 'Make minimal, scoped changes strictly inside allowed_paths.',
+          instructions: 'Keep edits minimal, clean, and strictly scoped inside allowed_paths with zero unrelated refactors.',
+          tags: ['build'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'unit-test',
+          name: 'Unit Test Authoring',
+          description: 'Write and run focused automated tests covering edge cases.',
+          instructions: 'Add or update focused automated tests for every behavior change and verify all tests pass.',
+          tags: ['build', 'testing'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'pre-gate',
+          name: '0-Token Pre-Gate',
+          description: 'Run deterministic lint, typecheck, and tests before AI review.',
+          instructions: 'Ensure all deterministic lint, typecheck, and test checks pass cleanly before requesting review.',
+          tags: ['gate', 'testing'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'diff-audit',
+          name: 'Diff Quality Audit',
+          description: 'Review git diff for correctness, readability, and regressions.',
+          instructions: 'Audit the git diff line-by-line for bugs, clarity, edge-case handling, and contract adherence.',
+          tags: ['review'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'security-audit',
+          name: 'Security Audit',
+          description: 'Check auth, secret hygiene, injection vectors, and input validation.',
+          instructions: 'Inspect diff for auth bypasses, secret leaks, command/SQL injection, and unsafe input handling.',
+          tags: ['review', 'security'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'playwright-uat',
+          name: 'UI / Browser UAT',
+          description: 'Verify visual layout, accessibility, and interactive flows.',
+          instructions: 'Verify UI hierarchy, responsive behavior, and interactive states without console errors.',
+          tags: ['review', 'ui'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'merge-queue',
+          name: 'Serialized Merge Queue',
+          description: 'Rebase onto main, re-verify checks, and land cleanly.',
+          instructions: 'Rebase onto the latest base branch, re-run verification checks, and merge cleanly without conflicts.',
+          tags: ['deploy'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'post-deploy-watch',
+          name: 'Post-Deploy Watch',
+          description: 'Verify health checks and error telemetry after landing.',
+          instructions: 'Confirm service health endpoints and error telemetry stay clean after merge/deploy.',
+          tags: ['deploy'],
+          enabled: true,
+          builtIn: true,
+        },
+      ];
+      for (const sk of builtinSkills) {
+        this.upsertSkill({ ...sk, createdAt: now, updatedAt: now });
+      }
+    }
+
+    const mcpCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM mcp_connectors').get() as { c: number } | undefined)?.c ?? 0,
+    );
+    if (mcpCount === 0) {
+      const builtinMcps: Array<Omit<McpConnectorSpec, 'createdAt' | 'updatedAt'>> = [
+        {
+          id: 'factory-mcp',
+          name: 'Facto PM & Memory MCP',
+          description: 'Built-in read-only ask_pm() and Product Memory lookup server.',
+          transport: 'stdio',
+          command: 'node',
+          args: ['packages/daemon/src/pm/mcp-server.ts'],
+          envKeys: [],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'github-mcp',
+          name: 'GitHub MCP',
+          description: 'Issues, PRs, reviews, and repository metadata via GitHub API.',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          envKeys: ['GITHUB_TOKEN'],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'playwright-mcp',
+          name: 'Playwright MCP',
+          description: 'Headless browser automation and DOM/visual inspection.',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@playwright/mcp@latest'],
+          envKeys: [],
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: 'sentry-mcp',
+          name: 'Sentry MCP',
+          description: 'Inspect production exceptions and stack traces.',
+          transport: 'http',
+          url: 'https://mcp.sentry.dev/mcp',
+          args: [],
+          envKeys: ['SENTRY_AUTH_TOKEN'],
+          enabled: false,
+          builtIn: true,
+        },
+        {
+          id: 'grafana-mcp',
+          name: 'Grafana MCP',
+          description: 'Query metrics, alerts, and post-deploy dashboards.',
+          transport: 'http',
+          url: 'http://127.0.0.1:8000/mcp',
+          args: [],
+          envKeys: ['GRAFANA_API_KEY'],
+          enabled: false,
+          builtIn: true,
+        },
+      ];
+      for (const m of builtinMcps) {
+        this.upsertMcpConnector({ ...m, createdAt: now, updatedAt: now });
+      }
+    }
+  }
+
+  public listSkills(onlyEnabled = false): SkillSpec[] {
+    const rows = (
+      onlyEnabled
+        ? this.db.prepare('SELECT * FROM skills WHERE enabled = 1 ORDER BY built_in DESC, name ASC').all()
+        : this.db.prepare('SELECT * FROM skills ORDER BY built_in DESC, name ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      instructions: String(r.instructions ?? ''),
+      sourcePath: r.source_path ? String(r.source_path) : undefined,
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  public getSkill(id: string): SkillSpec | null {
+    const r = this.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      instructions: String(r.instructions ?? ''),
+      sourcePath: r.source_path ? String(r.source_path) : undefined,
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  public upsertSkill(skill: SkillSpec): SkillSpec {
+    const now = new Date().toISOString();
+    const createdAt = skill.createdAt ?? now;
+    const updatedAt = skill.updatedAt ?? now;
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO skills
+          (id, name, description, instructions, source_path, tags_json, enabled, built_in, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        skill.id,
+        skill.name,
+        skill.description ?? '',
+        skill.instructions ?? '',
+        skill.sourcePath ?? null,
+        JSON.stringify(skill.tags ?? []),
+        skill.enabled ? 1 : 0,
+        skill.builtIn ? 1 : 0,
+        createdAt,
+        updatedAt,
+      );
+    return { ...skill, createdAt, updatedAt };
+  }
+
+  public deleteSkill(id: string): void {
+    this.db.prepare('DELETE FROM skills WHERE id = ?').run(id);
+  }
+
+  public listMcpConnectors(onlyEnabled = false): McpConnectorSpec[] {
+    const rows = (
+      onlyEnabled
+        ? this.db.prepare('SELECT * FROM mcp_connectors WHERE enabled = 1 ORDER BY built_in DESC, name ASC').all()
+        : this.db.prepare('SELECT * FROM mcp_connectors ORDER BY built_in DESC, name ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      transport: (String(r.transport) === 'http' ? 'http' : 'stdio') as 'stdio' | 'http',
+      command: r.command ? String(r.command) : undefined,
+      args: JSON.parse(String(r.args_json ?? '[]')) as string[],
+      url: r.url ? String(r.url) : undefined,
+      envKeys: JSON.parse(String(r.env_keys_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  public getMcpConnector(id: string): McpConnectorSpec | null {
+    const r = this.db.prepare('SELECT * FROM mcp_connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      transport: (String(r.transport) === 'http' ? 'http' : 'stdio') as 'stdio' | 'http',
+      command: r.command ? String(r.command) : undefined,
+      args: JSON.parse(String(r.args_json ?? '[]')) as string[],
+      url: r.url ? String(r.url) : undefined,
+      envKeys: JSON.parse(String(r.env_keys_json ?? '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      builtIn: Number(r.built_in) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  public upsertMcpConnector(mcp: McpConnectorSpec): McpConnectorSpec {
+    const now = new Date().toISOString();
+    const createdAt = mcp.createdAt ?? now;
+    const updatedAt = mcp.updatedAt ?? now;
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO mcp_connectors
+          (id, name, description, transport, command, args_json, url, env_keys_json, enabled, built_in, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        mcp.id,
+        mcp.name,
+        mcp.description ?? '',
+        mcp.transport ?? 'stdio',
+        mcp.command ?? null,
+        JSON.stringify(mcp.args ?? []),
+        mcp.url ?? null,
+        JSON.stringify(mcp.envKeys ?? []),
+        mcp.enabled ? 1 : 0,
+        mcp.builtIn ? 1 : 0,
+        createdAt,
+        updatedAt,
+      );
+    return { ...mcp, createdAt, updatedAt };
+  }
+
+  public deleteMcpConnector(id: string): void {
+    this.db.prepare('DELETE FROM mcp_connectors WHERE id = ?').run(id);
   }
 }

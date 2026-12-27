@@ -64,25 +64,58 @@ export class ClaudeNativeDriver implements AgentDriver {
   }
 
   private writeLine(obj: Record<string, unknown>): void {
-    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed) return;
-    this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    if (!this.proc?.child.stdin || this.proc.child.stdin.destroyed || this.proc.child.stdin.writableEnded) return;
+    try {
+      this.proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch {
+      // Child stdin closed (EPIPE) — handled by error/exit listeners
+    }
   }
 
   public async startSession(config: DriverSessionConfig): Promise<{ vendorSessionId?: string }> {
     this.config = config;
-    const defaultArgs = [
-      '-p',
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      '--permission-prompt-tool',
-      'stdio',
-    ];
-    if (config.model) defaultArgs.push('--model', config.model);
-    const args = config.args && config.args.length > 0 ? config.args : defaultArgs;
+    const customArgs = config.args ?? [];
+    const isMockScript = customArgs.some((a) => /\.(mjs|cjs|js|ts)$/.test(a));
+
+    let args: string[];
+    if (isMockScript) {
+      args = [...customArgs];
+    } else {
+      args = [
+        '-p',
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--include-partial-messages',
+        '--permission-prompt-tool',
+        'stdio',
+      ];
+      if (config.model && !customArgs.includes('--model')) {
+        args.push('--model', config.model);
+      }
+      // Preserve protocol-required flags when extra custom args are supplied
+      for (let i = 0; i < customArgs.length; i++) {
+        const flag = customArgs[i]!;
+        if (
+          flag === '-p' ||
+          flag === '--verbose' ||
+          flag === '--include-partial-messages'
+        ) {
+          continue;
+        }
+        if (
+          flag === '--input-format' ||
+          flag === '--output-format' ||
+          flag === '--permission-prompt-tool'
+        ) {
+          i++; // skip protocol flag value already pinned above
+          continue;
+        }
+        args.push(flag);
+      }
+    }
 
     this.proc = this.supervisor.spawnManaged({
       command: config.binary,
@@ -92,13 +125,49 @@ export class ClaudeNativeDriver implements AgentDriver {
       attemptId: config.attemptId,
       driver: this.driverKind,
       extraEnv: config.extraEnv,
-      isolatedConfigDir: ProcessSupervisor.defaultIsolatedConfigDir(config.taskId, config.attemptId),
+    });
+    this.proc.child.stdin?.on('error', () => {});
+
+    let spawnError: NodeJS.ErrnoException | null = null;
+    this.proc.child.once('error', (err: NodeJS.ErrnoException) => {
+      spawnError = err;
+      this.emit({
+        type: 'attempt.ended',
+        reason: 'error',
+        headCommit: config.baseCommit,
+        error: {
+          code: err.code ?? 'SPAWN_ERROR',
+          message: err.message || `Failed to spawn Claude CLI "${config.binary}"`,
+        },
+      });
+      if (this.turnResolver) {
+        this.turnActive = false;
+        const resolve = this.turnResolver;
+        this.turnResolver = null;
+        resolve();
+      }
     });
 
     if (this.proc.child.stdout) {
       this.rl = readline.createInterface({ input: this.proc.child.stdout, crlfDelay: Infinity });
       this.rl.on('line', (line) => {
-        void this.handleStdoutLine(line);
+        this.handleStdoutLine(line).catch((err) => {
+          this.emit({
+            type: 'attempt.ended',
+            reason: 'error',
+            headCommit: config.baseCommit,
+            error: {
+              code: 'DRIVER_LINE_ERROR',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+          if (this.turnResolver) {
+            this.turnActive = false;
+            const resolve = this.turnResolver;
+            this.turnResolver = null;
+            resolve();
+          }
+        });
       });
     }
 
@@ -121,14 +190,14 @@ export class ClaudeNativeDriver implements AgentDriver {
         this.turnActive = false;
         const resolve = this.turnResolver;
         this.turnResolver = null;
-        if (code !== 0 && code !== null) {
+        if (!spawnError && code !== 0) {
           this.emit({
             type: 'attempt.ended',
             reason: 'error',
             headCommit: config.baseCommit,
             error: {
               code: 'PROCESS_EXIT',
-              message: `Claude CLI exited with code ${code} (signal ${signal ?? 'none'})`,
+              message: `Claude CLI exited with code ${code ?? 'null'} (signal ${signal ?? 'none'})`,
             },
           });
         }
@@ -149,11 +218,12 @@ export class ClaudeNativeDriver implements AgentDriver {
   public async sendTurn(prompt: string, opts?: SendTurnOptions): Promise<void> {
     if (!this.config || !this.proc) throw new Error('ClaudeNativeDriver session not started');
 
-    // Guard against Claude CLI mid-turn stdin crash: interrupt first if active
-    if (this.turnActive) {
+    // Guard against Claude CLI mid-turn stdin crash: interrupt or await prior turn without leaking resolver
+    if (this.turnActive || this.turnResolver) {
       if (opts?.liveSteer) {
         await this.abort();
-      } else {
+      }
+      if (this.turnResolver) {
         await new Promise<void>((resolve) => {
           const prev = this.turnResolver;
           this.turnResolver = () => {

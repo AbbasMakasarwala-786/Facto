@@ -1,5 +1,7 @@
 # 06 — Initial Build Plan (Day-1 Vertical Slice)
 
+> **Status (`v0.1.0`) — Living Design / Historical Slice Doc:** The Day-1 vertical slice described below is **shipped in `v0.1.0`** (with 19 automated tests on macOS & Ubuntu/Linux using built-in `node:sqlite` WAL + FTS5 and zero external npm dependencies). **`[Roadmap]` items not yet built:** Tier-2 Docker/MicroVM sandbox, `sqlite-vec`/RRF & Dreaming, Voice-to-Taste, Playwright UAT, Post-Deploy Grafana/Sentry Sentinel, Mobile PWA/E2EE relay, `node-pty`, React/Vite migration, and Windows support.
+
 ## Goal of the Initial Slice
 
 Before building the full Visual Studio, PM Meeting Bot, or Grafana Sentinel, we want a **clean, testable, end-to-end vertical slice** that proves the hardest parts early:

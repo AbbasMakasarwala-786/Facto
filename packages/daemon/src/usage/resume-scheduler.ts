@@ -4,6 +4,7 @@ import { buildEnvelope, makeId } from '../drivers/types.ts';
 import type { CliUsageMonitor } from './quota-monitor.ts';
 
 const MAX_TIMER_SLICE_MS = 60_000; // Safe 1-minute slice handles laptop sleep/wake & multi-day waits cleanly
+const MAX_RESUME_ATTEMPTS = 5; // Cap automatic retry loops to avoid infinite spinning
 
 export interface QuotaResumeSchedulerHooks {
   onResumeTask: (schedule: QuotaResumeScheduleRecord, handoffMarkdown?: string) => Promise<void>;
@@ -70,7 +71,8 @@ export class QuotaResumeScheduler {
     }
 
     if (candidates.length > 0) {
-      return new Date(Math.min(...candidates)).toISOString();
+      // Wait for ALL exhausted reset windows (latest reset) rather than waking up into another 429
+      return new Date(Math.max(...candidates)).toISOString();
     }
 
     return new Date(nowMs + this.getDefaultCooldownSec() * 1000).toISOString();
@@ -170,14 +172,22 @@ export class QuotaResumeScheduler {
   }
 
   /**
-   * Re-arms all persisted `'scheduled'` quota resumes on daemon startup so overnight waits survive restarts.
+   * Re-arms all persisted `'scheduled'` and interrupted `'verifying'` quota resumes on daemon startup
+   * so overnight waits survive restarts cleanly.
    */
   public recoverOnBoot(): QuotaResumeScheduleRecord[] {
     const scheduled = this.store.listQuotaResumeSchedules('scheduled');
-    for (const sched of scheduled) {
+    const verifying = this.store.listQuotaResumeSchedules('verifying');
+    for (const sched of verifying) {
+      this.store.updateQuotaResumeScheduleStatus(sched.taskId, 'scheduled', {
+        reason: 'Recovered interrupted verification after daemon restart',
+      });
+    }
+    const all = [...scheduled, ...verifying];
+    for (const sched of all) {
       this.armTimer(sched.taskId);
     }
-    return scheduled;
+    return all;
   }
 
   public listSchedules(): QuotaResumeScheduleRecord[] {
@@ -225,6 +235,14 @@ export class QuotaResumeScheduler {
     if (!opts?.force && sched.status !== 'scheduled') {
       return { resumed: false, status: sched.status };
     }
+    if (!opts?.force && sched.attempts >= MAX_RESUME_ATTEMPTS) {
+      this.store.updateQuotaResumeScheduleStatus(taskId, 'failed', {
+        reason: `Exceeded max auto-resume attempts (${MAX_RESUME_ATTEMPTS})`,
+      });
+      this.store.updateTaskStatus(taskId, 'waiting_human', sched.stageId);
+      this.hooks.broadcast?.('state.changed', { reason: 'quota.failed', taskId });
+      return { resumed: false, status: 'failed' };
+    }
 
     const prevTimer = this.timers.get(taskId);
     if (prevTimer) {
@@ -235,25 +253,60 @@ export class QuotaResumeScheduler {
     this.inFlight.add(taskId);
     try {
       this.store.updateQuotaResumeScheduleStatus(taskId, 'verifying', { incrementAttempts: true });
+      const currentAttempts = sched.attempts + 1;
 
       // Unless user clicked "Resume Now", probe live CLI usage to confirm credits actually refreshed
       if (!opts?.force) {
-        const refreshed = await this.usageMonitor.refreshCli(sched.cliId).catch(() => null);
+        let probeError: string | null = null;
+        const refreshed = await this.usageMonitor.refreshCli(sched.cliId).catch((err) => {
+          probeError = err instanceof Error ? err.message : String(err);
+          return null;
+        });
+
+        // Never blindly mark CLI ready if the probe actually errored or timed out
+        if (probeError || (refreshed && (refreshed.lastError || refreshed.status === 'unavailable'))) {
+          if (currentAttempts >= MAX_RESUME_ATTEMPTS) {
+            this.store.updateQuotaResumeScheduleStatus(taskId, 'failed', {
+              reason: `Quota probe failed after ${currentAttempts} attempts: ${probeError ?? refreshed?.lastError ?? 'unavailable'}`,
+            });
+            this.store.updateTaskStatus(taskId, 'waiting_human', sched.stageId);
+            this.hooks.broadcast?.('state.changed', { reason: 'quota.failed', taskId });
+            return { resumed: false, status: 'failed' };
+          }
+          const backoffMs = Math.min(300_000, 30_000 * Math.pow(2, Math.max(0, currentAttempts - 1)));
+          const nextIso = new Date(Date.now() + backoffMs).toISOString();
+          this.store.updateQuotaResumeScheduleStatus(taskId, 'scheduled', {
+            resumeAt: nextIso,
+            reason: `Quota refresh probe failed (${probeError ?? refreshed?.lastError ?? 'unavailable'}); retrying at ${nextIso}`,
+          });
+          this.armTimer(taskId);
+          this.hooks.broadcast?.('state.changed', { reason: 'quota.rescheduled', taskId });
+          return { resumed: false, status: 'rescheduled', nextResumeAt: nextIso };
+        }
+
         if (refreshed && refreshed.status === 'exhausted') {
+          if (currentAttempts >= MAX_RESUME_ATTEMPTS) {
+            this.store.updateQuotaResumeScheduleStatus(taskId, 'failed', {
+              reason: `Provider still exhausted after ${currentAttempts} auto-resume attempts`,
+            });
+            this.store.updateTaskStatus(taskId, 'waiting_human', sched.stageId);
+            this.hooks.broadcast?.('state.changed', { reason: 'quota.failed', taskId });
+            return { resumed: false, status: 'failed' };
+          }
           const newerReset = refreshed.windows
             .map((w) => w.resetsAt)
             .filter((r): r is string => Boolean(r) && Date.parse(r!) > Date.now() + 5_000)
-            .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
-          if (newerReset) {
-            const nextIso = new Date(Date.parse(newerReset) + (this.hooks.safetyBufferMs ?? 15_000)).toISOString();
-            this.store.updateQuotaResumeScheduleStatus(taskId, 'scheduled', {
-              resumeAt: nextIso,
-              reason: `Provider still exhausted; re-scheduled for ${nextIso}`,
-            });
-            this.armTimer(taskId);
-            this.hooks.broadcast?.('state.changed', { reason: 'quota.rescheduled', taskId });
-            return { resumed: false, status: 'rescheduled', nextResumeAt: nextIso };
-          }
+            .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+          const nextIso = newerReset
+            ? new Date(Date.parse(newerReset) + (this.hooks.safetyBufferMs ?? 15_000)).toISOString()
+            : new Date(Date.now() + Math.min(300_000, 30_000 * Math.pow(2, Math.max(0, currentAttempts - 1)))).toISOString();
+          this.store.updateQuotaResumeScheduleStatus(taskId, 'scheduled', {
+            resumeAt: nextIso,
+            reason: `Provider still exhausted; re-scheduled for ${nextIso}`,
+          });
+          this.armTimer(taskId);
+          this.hooks.broadcast?.('state.changed', { reason: 'quota.rescheduled', taskId });
+          return { resumed: false, status: 'rescheduled', nextResumeAt: nextIso };
         }
       }
 

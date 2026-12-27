@@ -103,150 +103,198 @@ export class QuotaRelayRunner {
         continue;
       }
 
-      const attemptId = makeId('att');
-      attemptsRun.push({ attemptId, agentId: benchEntry.id, driver: benchEntry.driver });
-      classifier.resetAttemptCounters();
-      this.manualSwapRequested = false;
+      let transientBackoffSec: number | null = null;
+      let transientAttempts = 0;
 
-      const driver = opts.driverFactory
-        ? opts.driverFactory(benchEntry)
-        : createDriverForBenchEntry(benchEntry, this.supervisor, this.store);
-      this.activeDriver = driver;
+      while (true) {
+        const attemptId = makeId('att');
+        attemptsRun.push({ attemptId, agentId: benchEntry.id, driver: benchEntry.driver });
+        if (transientAttempts === 0) classifier.resetAttemptCounters();
+        this.manualSwapRequested = false;
 
-      let relayReason: string | null = null;
-      let relayCooldownSec = 900;
-      let skipReason: string | null = null;
-      let fatalError: string | null = null;
+        const driver = opts.driverFactory
+          ? opts.driverFactory(benchEntry)
+          : createDriverForBenchEntry(benchEntry, this.supervisor, this.store);
+        this.activeDriver = driver;
 
-      const unsubscribe = driver.onEvent((ev) => {
-        opts.onEvent?.(ev);
-        const ledgerRes = ledger.recordEvent(ev);
-        const action = classifier.classifyEvent(ev, ledgerRes.consecutiveError);
+        let relayReason: string | null = null;
+        let relayCooldownSec = 900;
+        let skipReason: string | null = null;
+        let fatalError: string | null = null;
+        let sawCompletion = false;
+        let abortingForRelay = false;
+        transientBackoffSec = null;
 
-        if (action.kind === 'quota_relay' || action.kind === 'doom_loop_break') {
-          relayReason = action.reason;
-          relayCooldownSec = action.kind === 'quota_relay' ? action.cooldownSec : 0;
-        } else if (action.kind === 'auth_skip') {
-          skipReason = action.reason;
-        } else if (ev.payload.type === 'attempt.ended' && ev.payload.reason === 'error') {
-          fatalError = ev.payload.error?.message ?? 'Agent attempt failed';
-        }
-      });
+        const unsubscribe = driver.onEvent((ev) => {
+          opts.onEvent?.(ev);
+          const ledgerRes = ledger.recordEvent(ev);
+          const action = classifier.classifyEvent(ev, ledgerRes.consecutiveError);
 
-      try {
-        await driver.startSession({
-          taskId: opts.task.id,
-          stageId: opts.stageId,
-          attemptId,
-          cwd: worktree.worktreePath,
-          baseCommit: worktree.baseCommit,
-          binary: benchEntry.binary,
-          args: benchEntry.args,
-          agentName: benchEntry.id,
-          model: benchEntry.model,
-          allowedPaths: opts.task.allowedPaths,
-          forbiddenPaths: opts.task.forbiddenPaths,
-          extraEnv: worktree.runtime.env,
-          resumedFromHandoffId: lastHandoffId,
-          permissionTimeoutMs: opts.permissionTimeoutMs,
-          onPermissionRequest: opts.onPermissionRequest,
+          if (action.kind === 'quota_relay' || action.kind === 'doom_loop_break') {
+            relayReason = action.reason;
+            relayCooldownSec = action.kind === 'quota_relay' ? action.cooldownSec : 0;
+            if (!abortingForRelay) {
+              abortingForRelay = true;
+              void driver.abort().catch(() => {});
+            }
+          } else if (action.kind === 'transient_backoff') {
+            transientBackoffSec = action.retryAfterSec;
+          } else if (action.kind === 'auth_skip') {
+            skipReason = action.reason;
+          } else if (ev.payload.type === 'attempt.ended' && ev.payload.reason === 'error') {
+            fatalError = ev.payload.error?.message ?? 'Agent attempt failed';
+          } else if (
+            ev.payload.type === 'attempt.ended' &&
+            ev.payload.reason === 'completed'
+          ) {
+            sawCompletion = true;
+          } else if (
+            ev.payload.type === 'message.assistant.completed' &&
+            ev.payload.stopReason !== 'error' &&
+            ev.payload.stopReason !== 'cancelled'
+          ) {
+            sawCompletion = true;
+          } else if (ev.payload.type === 'telemetry.usage') {
+            sawCompletion = true;
+          }
         });
 
-        await driver.sendTurn(currentPrompt);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!relayReason) {
-          if (/429|rate.?limit|quota/i.test(msg)) {
-            relayReason = msg;
-          } else if (/ENOENT|unauthorized/i.test(msg)) {
-            skipReason = msg;
-          } else {
-            fatalError = msg;
+        try {
+          await driver.startSession({
+            taskId: opts.task.id,
+            stageId: opts.stageId,
+            attemptId,
+            cwd: worktree.worktreePath,
+            baseCommit: worktree.baseCommit,
+            binary: benchEntry.binary,
+            args: benchEntry.args,
+            agentName: benchEntry.id,
+            model: benchEntry.model,
+            allowedPaths: opts.task.allowedPaths,
+            forbiddenPaths: opts.task.forbiddenPaths,
+            extraEnv: worktree.runtime.env,
+            resumedFromHandoffId: lastHandoffId,
+            permissionTimeoutMs: opts.permissionTimeoutMs,
+            onPermissionRequest: opts.onPermissionRequest,
+          });
+
+          await driver.sendTurn(currentPrompt);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!relayReason) {
+            if (/\b(http\s*429|too\s+many\s+requests|rate[_\s-]*limit|quota[_\s-]*(?:exceeded|exhausted)|resource[_\s-]*exhausted)\b/i.test(msg)) {
+              relayReason = msg;
+            } else if (/\b(ENOENT|unauthorized|unauthenticated)\b/i.test(msg)) {
+              skipReason = msg;
+            } else {
+              fatalError = msg;
+            }
           }
+        } finally {
+          unsubscribe();
+          await driver.stop();
+          this.activeDriver = null;
         }
-      } finally {
-        unsubscribe();
-        await driver.stop();
-        this.activeDriver = null;
-      }
 
-      if (this.manualSwapRequested && !relayReason) {
-        relayReason = 'Manual user agent swap';
-        relayCooldownSec = 0;
-      }
+        if (this.manualSwapRequested && !relayReason) {
+          relayReason = 'Manual user agent swap';
+          relayCooldownSec = 0;
+        }
 
-      if (skipReason) {
-        lastError = skipReason;
-        continue;
-      }
+        if (
+          transientBackoffSec !== null &&
+          !relayReason &&
+          !fatalError &&
+          !skipReason &&
+          transientAttempts < 2
+        ) {
+          transientAttempts++;
+          const waitMs = Math.min(30_000, Math.max(250, Math.round(transientBackoffSec * 1000)));
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, waitMs);
+            if (typeof t.unref === 'function') t.unref();
+          });
+          continue;
+        }
 
-      if (!relayReason && !fatalError) {
-        // Success! Checkpoint final clean state
-        const finalCkpt = this.worktrees.checkpoint(
-          opts.task.id,
-          `feat(factory): complete ${opts.stageId} (${benchEntry.id})`,
-          worktree.baseCommit,
+        if (skipReason) {
+          lastError = skipReason;
+          break;
+        }
+
+        if (!relayReason && !fatalError && !sawCompletion) {
+          fatalError = `Agent "${benchEntry.id}" exited without emitting a completion or result event`;
+        }
+
+        if (!relayReason && !fatalError) {
+          // Success! Checkpoint final clean state
+          const finalCkpt = this.worktrees.checkpoint(
+            opts.task.id,
+            `feat(factory): complete ${opts.stageId} (${benchEntry.id})`,
+            worktree.baseCommit,
+          );
+          this.store.updateTaskStatus(opts.task.id, 'watching', opts.stageId);
+          return {
+            status: 'completed',
+            worktree,
+            attemptsRun,
+            handoffs,
+            finalCommit: finalCkpt.commitSha,
+          };
+        }
+
+        // Failover / Quota Relay path
+        const effectiveReason = relayReason ?? fatalError ?? 'Agent failed';
+        lastError = effectiveReason;
+        if (relayCooldownSec > 0) {
+          this.cooldownUntil.set(benchEntry.id, Date.now() + relayCooldownSec * 1000);
+        }
+
+        const nextBench = opts.bench[i + 1];
+        const serialized = this.serializer.createHandoff({
+          task: opts.task,
+          stageId: opts.stageId,
+          fromAttemptId: attemptId,
+          fromAgent: benchEntry.id,
+          reason: effectiveReason,
+          baseCommit: worktree.baseCommit,
+          worktreeBranch: worktree.branch,
+          ledger,
+          activeMemoryRules: opts.activeMemoryRules,
+        });
+        handoffs.push(serialized.packet);
+        lastHandoffId = serialized.packet.handoffId;
+
+        const handoffEvent = this.store.appendEvent(
+          buildEnvelope(
+            { taskId: opts.task.id, stageId: opts.stageId, attemptId },
+            { kind: 'system' },
+            {
+              type: 'handoff.created',
+              handoffId: serialized.packet.handoffId,
+              fromAttemptId: attemptId,
+              toDriver: nextBench?.id ?? 'human_escalation',
+              checkpointCommit: serialized.packet.checkpointCommit,
+              reason: effectiveReason,
+              summary: serialized.packet.nextSafeStep,
+              handoffPath: serialized.markdownPath,
+            },
+          ),
         );
-        this.store.updateTaskStatus(opts.task.id, 'watching', opts.stageId);
-        return {
-          status: 'completed',
-          worktree,
-          attemptsRun,
-          handoffs,
-          finalCommit: finalCkpt.commitSha,
-        };
+        opts.onEvent?.(handoffEvent);
+
+        if (!nextBench) break;
+
+        // Deterministic resume prompt for Agent B
+        currentPrompt = [
+          `You are resuming Facto task ${opts.task.id} seamlessly after a Quota Relay handoff.`,
+          `All prior partial work is committed in this worktree at commit ${serialized.packet.checkpointCommit.slice(0, 8)}.`,
+          `Follow the Handoff Packet below strictly — do NOT repeat failed attempts listed in Section 4.`,
+          '',
+          serialized.markdown,
+        ].join('\n');
+        break;
       }
-
-      // Failover / Quota Relay path
-      const effectiveReason = relayReason ?? fatalError ?? 'Agent failed';
-      lastError = effectiveReason;
-      if (relayCooldownSec > 0) {
-        this.cooldownUntil.set(benchEntry.id, Date.now() + relayCooldownSec * 1000);
-      }
-
-      const nextBench = opts.bench[i + 1];
-      const serialized = this.serializer.createHandoff({
-        task: opts.task,
-        stageId: opts.stageId,
-        fromAttemptId: attemptId,
-        fromAgent: benchEntry.id,
-        reason: effectiveReason,
-        baseCommit: worktree.baseCommit,
-        worktreeBranch: worktree.branch,
-        ledger,
-        activeMemoryRules: opts.activeMemoryRules,
-      });
-      handoffs.push(serialized.packet);
-      lastHandoffId = serialized.packet.handoffId;
-
-      const handoffEvent = this.store.appendEvent(
-        buildEnvelope(
-          { taskId: opts.task.id, stageId: opts.stageId, attemptId },
-          { kind: 'system' },
-          {
-            type: 'handoff.created',
-            handoffId: serialized.packet.handoffId,
-            fromAttemptId: attemptId,
-            toDriver: nextBench?.id ?? 'human_escalation',
-            checkpointCommit: serialized.packet.checkpointCommit,
-            reason: effectiveReason,
-            summary: serialized.packet.nextSafeStep,
-            handoffPath: serialized.markdownPath,
-          },
-        ),
-      );
-      opts.onEvent?.(handoffEvent);
-
-      if (!nextBench) break;
-
-      // Deterministic resume prompt for Agent B
-      currentPrompt = [
-        `You are resuming Facto task ${opts.task.id} seamlessly after a Quota Relay handoff.`,
-        `All prior partial work is committed in this worktree at commit ${serialized.packet.checkpointCommit.slice(0, 8)}.`,
-        `Follow the Handoff Packet below strictly — do NOT repeat failed attempts listed in Section 4.`,
-        '',
-        serialized.markdown,
-      ].join('\n');
     }
 
     this.store.updateTaskStatus(opts.task.id, 'waiting_human', opts.stageId);

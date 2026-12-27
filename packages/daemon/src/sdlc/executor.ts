@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   TaskSpecSchema,
   type AgentBenchEntry,
@@ -17,7 +19,7 @@ import {
   createDriverForBenchEntry,
   listAvailableModels,
 } from '../drivers/registry.ts';
-import { buildEnvelope, makeId, type AgentDriver } from '../drivers/types.ts';
+import { buildEnvelope, makeId, type AgentDriver, type McpServerInjection } from '../drivers/types.ts';
 import type { ProcessSupervisor } from '../process/supervisor.ts';
 import { HandoffSerializer } from '../relay/handoff.ts';
 import { TaskExecutionLedger } from '../relay/ledger.ts';
@@ -26,7 +28,7 @@ import type { CliUsageMonitor } from '../usage/quota-monitor.ts';
 import type { QuotaResumeScheduler } from '../usage/resume-scheduler.ts';
 import type { SdlcEngine } from './engine.ts';
 import { SerializedMergeQueue, type MergeQueueResult } from './merge-queue.ts';
-import { runDeterministicPreGate } from './pre-gate.ts';
+import { runDeterministicPreGateAsync, type PreGateCommand } from './pre-gate.ts';
 
 export interface LiveWorktreeDiff {
   worktreePath: string | null;
@@ -117,6 +119,146 @@ export function inspectGitRepoInfo(repoPath: string): {
  * with strict project-isolated SQLite Product Memory and persistent conversation continuity.
  * Zero canned responses.
  */
+const MCP_SERVER_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../pm/mcp-server.ts',
+);
+
+const MAX_SKILL_FILE_BYTES = 8 * 1024;
+const MAX_DIFF_EVENT_BYTES = 64 * 1024;
+
+function isPathContainedIn(targetPath: string, rootDir: string): boolean {
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const lstat = fs.lstatSync(targetPath);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return false;
+    const realTarget = fs.realpathSync(targetPath);
+    return realTarget === realRoot || realTarget.startsWith(realRoot + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+function readSkillSourceSafely(sourcePath: string | undefined, allowedRoots: string[]): string | null {
+  if (!sourcePath) return null;
+  const trimmed = sourcePath.trim();
+  if (!trimmed) return null;
+  for (const root of allowedRoots) {
+    const candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(root, trimmed);
+    if (!isPathContainedIn(candidate, root)) continue;
+    try {
+      const fd = fs.openSync(candidate, 'r');
+      try {
+        const buf = Buffer.alloc(MAX_SKILL_FILE_BYTES);
+        const bytesRead = fs.readSync(fd, buf, 0, MAX_SKILL_FILE_BYTES, 0);
+        const text = buf.subarray(0, bytesRead).toString('utf8').trim();
+        return text || null;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function ensureRepoHasInitialCommit(repoPath: string): void {
+  const info = inspectGitRepoInfo(repoPath);
+  if (!info.isGitRepo) {
+    // Double-check if it's a freshly initialized git repo with 0 commits
+    try {
+      const inside = execFileSync(
+        'git',
+        [...HARDENED_GIT_FLAGS, 'rev-parse', '--is-inside-work-tree'],
+        { cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      ).trim();
+      if (inside === 'true') {
+        throw new Error(
+          `Repository "${repoPath}" has no commits yet. Make an initial commit on main before launching tasks.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('no commits yet')) throw err;
+    }
+    throw new Error(`Directory "${repoPath}" is not a git repository.`);
+  }
+}
+
+function capDiffFilesForEvent(files: LiveWorktreeDiff['files']): {
+  files: LiveWorktreeDiff['files'];
+  truncated: boolean;
+} {
+  const kept: LiveWorktreeDiff['files'] = [];
+  let used = 256;
+  let truncated = false;
+  for (const f of files) {
+    const size = Buffer.byteLength(JSON.stringify(f), 'utf8');
+    if (used + size <= MAX_DIFF_EVENT_BYTES) {
+      kept.push(f);
+      used += size + 1;
+      continue;
+    }
+    const rem = MAX_DIFF_EVENT_BYTES - used - 180;
+    if (rem > 200) {
+      const partial = {
+        ...f,
+        unifiedDiff: `${f.unifiedDiff.slice(0, rem)}\n... [truncated to stay within 64 KB event limit]`,
+      };
+      if (used + Buffer.byteLength(JSON.stringify(partial), 'utf8') <= MAX_DIFF_EVENT_BYTES) {
+        kept.push(partial);
+      }
+    }
+    truncated = true;
+    break;
+  }
+  if (kept.length < files.length) truncated = true;
+  return { files: kept, truncated };
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+  none: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+function detectLaneBlockingVerdict(
+  text: string,
+  blocksMergeOnSeverity: 'critical' | 'high' | 'medium' | 'none' = 'high',
+): string | null {
+  if (!text.trim()) return null;
+
+  // Explicit failure/changes-requested verdicts (avoid negated forms like "no request changes")
+  if (
+    /\b(CHANGES[_\s]REQUESTED|REQUEST(?:ING)?\s+CHANGES|VERDICT\s*:\s*FAIL)\b/i.test(text) &&
+    !/\bno\s+changes\s+requested\b/i.test(text)
+  ) {
+    return 'Requested changes';
+  }
+  if (/^\s*(?:[#*-]+\s*)?(?:status|verdict|recommendation)\s*:\s*(?:FAIL|REJECT|BLOCK)\b/im.test(text)) {
+    return 'Verdict: FAIL';
+  }
+
+  const threshold = SEVERITY_RANK[blocksMergeOnSeverity] ?? 3;
+  if (threshold <= 0) return null;
+
+  // Look for explicit finding lines declaring severity: critical|high|medium (ignoring "none" / "0 critical" / "no high")
+  const severityRegex = /\b(?:severity\s*[:=]\s*|\[\s*)(CRITICAL|HIGH|MEDIUM)\b/gi;
+  for (const m of text.matchAll(severityRegex)) {
+    const sev = m[1]!.toLowerCase();
+    const rank = SEVERITY_RANK[sev] ?? 0;
+    if (rank >= threshold) {
+      const start = Math.max(0, (m.index ?? 0) - 24);
+      const prefix = text.slice(start, m.index ?? 0);
+      if (/\b(?:no|zero|0|without)\s+$/i.test(prefix)) continue;
+      return `Blocking ${sev.toUpperCase()} severity finding`;
+    }
+  }
+  return null;
+}
+
 export class RealPmAgentService {
   private readonly store: FactoryStore;
   private readonly supervisor: ProcessSupervisor;
@@ -125,6 +267,7 @@ export class RealPmAgentService {
     string,
     { driver: AgentDriver | null; startedAt: string; phase: string; model: string; liveText: string; aborted: boolean }
   >();
+  private readonly pmMutexes = new Map<string, Promise<unknown>>();
 
   constructor(store: FactoryStore, supervisor: ProcessSupervisor, hooks: RealExecutorHooks) {
     this.store = store;
@@ -168,6 +311,29 @@ export class RealPmAgentService {
   }
 
   public async sendMessage(
+    projectId: string,
+    userText: string,
+    opts?: { model?: string },
+  ): Promise<{ userMessageId: string; pmMessageId: string; content: string; bullets: string[]; suggestedTitle: string | null }> {
+    // Per-project mutex prevents concurrent double-clicks from leaking orphan processes
+    // or racing on pmConversationId updates.
+    const prev = this.pmMutexes.get(projectId) ?? Promise.resolve();
+    const next = prev.then(
+      () => this.sendMessageUnlocked(projectId, userText, opts),
+      () => this.sendMessageUnlocked(projectId, userText, opts),
+    );
+    const tail = next.catch(() => undefined);
+    this.pmMutexes.set(projectId, tail);
+    try {
+      return await next;
+    } finally {
+      if (this.pmMutexes.get(projectId) === tail) {
+        this.pmMutexes.delete(projectId);
+      }
+    }
+  }
+
+  private async sendMessageUnlocked(
     projectId: string,
     userText: string,
     opts?: { model?: string },
@@ -361,7 +527,11 @@ export class RealTaskExecutor {
   private readonly supervisor: ProcessSupervisor;
   private readonly sdlc: SdlcEngine;
   private readonly hooks: RealExecutorHooks;
-  private readonly runningDrivers = new Map<string, { driver: AgentDriver; stageId: string; benchIndex: number }>();
+  private readonly runningDrivers = new Map<
+    string,
+    { stageId: string; benchIndex: number; agentId: string; drivers: Set<AgentDriver> }
+  >();
+  private readonly mergeQueues = new Map<string, SerializedMergeQueue>();
 
   constructor(
     store: FactoryStore,
@@ -377,6 +547,40 @@ export class RealTaskExecutor {
 
   public isTaskRunning(taskId: string): boolean {
     return this.runningDrivers.has(taskId);
+  }
+
+  private getMergeQueue(projectId: string, repoPath: string, worktrees: WorktreeManager): SerializedMergeQueue {
+    const existing = this.mergeQueues.get(projectId);
+    if (existing) return existing;
+    const queue = new SerializedMergeQueue(repoPath, worktrees, this.store);
+    this.mergeQueues.set(projectId, queue);
+    return queue;
+  }
+
+  private launchStageBackground(
+    taskId: string,
+    stageId: string,
+    opts?: Parameters<RealTaskExecutor['executeStage']>[2],
+  ): void {
+    void this.executeStage(taskId, stageId, opts).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        this.store.openEscalation({
+          id: makeId('esc'),
+          taskId,
+          stageId,
+          kind: 'circuit_breaker',
+          glowKind: 'rose_alert',
+          title: `Stage "${stageId}" Failed Unexpectedly`,
+          promptMd: msg,
+          options: [{ id: 'retry', label: 'Retry Stage', recommended: true }],
+        });
+        this.store.updateTaskStatus(taskId, 'waiting_human', stageId);
+      } catch {
+        // best effort state transition
+      }
+      this.hooks.broadcast('state.changed', { reason: 'stage.error', taskId, stageId, error: msg });
+    });
   }
 
   private getWorktreeManager(projectId: string): WorktreeManager {
@@ -397,6 +601,8 @@ export class RealTaskExecutor {
   }): Promise<TaskSpec> {
     const proj = this.store.listProjects().find((p) => p.id === input.projectId);
     if (!proj) throw new Error(`Project "${input.projectId}" not found.`);
+
+    ensureRepoHasInitialCommit(proj.repoPath);
 
     const pipeline = this.sdlc.ensureDefaultPipeline(input.projectId);
     const entryStage =
@@ -448,7 +654,7 @@ export class RealTaskExecutor {
     this.hooks.broadcast('state.changed', { reason: 'task.created', taskId });
 
     if (input.autoStart !== false) {
-      void this.executeStage(taskId, entryStage.id);
+      this.launchStageBackground(taskId, entryStage.id);
     }
 
     return spec;
@@ -480,6 +686,8 @@ export class RealTaskExecutor {
     const stage = pipeline.stages.find((s) => s.id === stageId);
     if (!stage) throw new Error(`Stage "${stageId}" not found.`);
 
+    ensureRepoHasInitialCommit(proj.repoPath);
+
     const worktrees = new WorktreeManager(proj.repoPath, this.store);
     const wt = await worktrees.create(taskId);
     const baseCommit = task.baseCommit || wt.baseCommit;
@@ -497,12 +705,18 @@ export class RealTaskExecutor {
     this.store.updateTaskStatus(taskId, 'running', stage.id);
     this.hooks.broadcast('state.changed', { reason: 'stage.started', taskId, stageId: stage.id });
 
-    // Review stage: ALWAYS run 0-Token Deterministic Pre-Gate FIRST!
-    if (stage.kind === 'review') {
-      const preGate = runDeterministicPreGate({
+    // Identify deterministic 0-token gate stages (e.g. zazen_factory `gate` stage)
+    const isDeterministicGateStage =
+      stage.id === 'gate' || (stage.kind === 'custom' && (stage.preGateCommands?.length ?? 0) > 0);
+    const enabledSubagents = (stage.subagents ?? []).filter((s) => s.enabled);
+
+    // Review & deterministic Gate stages: ALWAYS run async 0-Token Deterministic Pre-Gate FIRST!
+    if (stage.kind === 'review' || isDeterministicGateStage) {
+      const preGate = await runDeterministicPreGateAsync({
         worktreePath: wt.worktreePath,
         baseCommit,
         allowedPaths: task.allowedPaths,
+        forbiddenPaths: task.forbiddenPaths,
         commands: stage.preGateCommands ?? [],
         extraEnv: wt.runtime.env,
       });
@@ -519,7 +733,7 @@ export class RealTaskExecutor {
           type: 'message.assistant.completed',
           turnId: makeId('turn'),
           stopReason: 'end_turn',
-          text: `0-Token Deterministic Pre-Gate (${preGate.allPassed ? 'PASSED' : 'FAILED'}):\n${summaryLines.join('\n')}`,
+          text: `0-Token Deterministic ${isDeterministicGateStage ? 'Quality Gate' : 'Pre-Gate'} (${preGate.allPassed ? 'PASSED' : 'FAILED'}):\n${summaryLines.join('\n')}`,
         },
       );
 
@@ -530,7 +744,9 @@ export class RealTaskExecutor {
           stageId: stage.id,
           kind: 'review_limit',
           glowKind: 'rose_alert',
-          title: 'Pre-Gate Failed (0 Reviewer Tokens Spent)',
+          title: isDeterministicGateStage
+            ? 'Quality Gate Failed (0 Tokens Spent)'
+            : 'Pre-Gate Failed (0 Reviewer Tokens Spent)',
           promptMd: preGate.failedSummary.slice(0, 1400),
           options: [
             { id: 'bounce_build', label: 'Send Failures Back to Build', recommended: true },
@@ -538,6 +754,35 @@ export class RealTaskExecutor {
         });
         this.store.updateTaskStatus(taskId, 'waiting_human', stage.id);
         this.hooks.broadcast('state.changed', { reason: 'pregate.failed', taskId });
+        return;
+      }
+
+      // Pure deterministic gate stage (no LLM review lanes): advance cleanly with 0 tokens spent!
+      if (isDeterministicGateStage && enabledSubagents.length === 0) {
+        if (stage.exitGate.mode === 'always_human') {
+          this.store.openEscalation({
+            id: makeId('esc'),
+            taskId,
+            stageId: stage.id,
+            kind: 'plan_approval',
+            glowKind: 'indigo_gate',
+            title: `${stage.name} Passed (0 Tokens) — Approve to Continue`,
+            promptMd: 'All deterministic gate checks passed. Approve to advance to the next stage.',
+            options: [{ id: 'approve', label: 'Approve & Advance', recommended: true }],
+          });
+          this.store.updateTaskStatus(taskId, 'waiting_human', stage.id);
+          this.hooks.broadcast('state.changed', { reason: 'stage.completed', taskId, stageId: stage.id });
+          return;
+        }
+        const enabledStages = pipeline.stages.filter((s) => s.enabled);
+        const curIdx = enabledStages.findIndex((s) => s.id === stage.id);
+        const nextStage = curIdx >= 0 && curIdx < enabledStages.length - 1 ? enabledStages[curIdx + 1] : null;
+        if (nextStage && nextStage.kind !== 'deploy') {
+          this.launchStageBackground(taskId, nextStage.id);
+          return;
+        }
+        this.store.updateTaskStatus(taskId, 'waiting_human', stage.id);
+        this.hooks.broadcast('state.changed', { reason: 'stage.completed', taskId, stageId: stage.id });
         return;
       }
     }
@@ -572,6 +817,7 @@ export class RealTaskExecutor {
 
     // Build KV-cache-ordered prompt with real Repo Map + active Memory Cards + live Diff
     const repoMap = buildRepoMap(wt.worktreePath, this.store, {
+      projectId: task.projectId,
       maxTokens: 1400,
       focusPaths: task.allowedPaths,
     });
@@ -597,101 +843,214 @@ export class RealTaskExecutor {
           ? `Review the Git Diff provided below strictly against the Task Contract, security best practices, and active memory rules. Reply directly in Markdown with concrete findings (severity: none/low/medium/high/critical) and an Approve or Request Changes recommendation — do NOT run shell commands or modify files.${diffContext}`
           : `Implement "${task.title}" cleanly inside this git worktree (${wt.worktreePath}), respecting allowed_paths [${task.allowedPaths.join(', ')}]. Write the real code and automated tests, run the verification tests via shell commands, and report exact pass/fail results.`);
 
+    const allowedSkillRoots = [wt.worktreePath, proj.repoPath];
+    const formatSkillsAndMcps = (skillIds?: string[], mcpIds?: string[]): string => {
+      const blocks: string[] = [];
+      if (skillIds && skillIds.length > 0) {
+        const allSkills = this.store.listSkills(true);
+        const matched = skillIds
+          .map((id) => allSkills.find((s) => s.id === id))
+          .filter((s): s is NonNullable<typeof s> => Boolean(s));
+        if (matched.length > 0) {
+          blocks.push(
+            '## Attached Skills\n' +
+              matched
+                .map((s) => {
+                  const fileBody = readSkillSourceSafely(s.sourcePath, allowedSkillRoots);
+                  const body = fileBody
+                    ? `${s.instructions ? `${s.instructions}\n\n` : ''}${fileBody}`
+                    : s.instructions || s.description;
+                  return `- **${s.name}** (\`${s.id}\`): ${body}`;
+                })
+                .join('\n'),
+          );
+        }
+      }
+      if (mcpIds && mcpIds.length > 0) {
+        const allMcps = this.store.listMcpConnectors(true);
+        const matched = mcpIds
+          .map((id) => allMcps.find((m) => m.id === id))
+          .filter((m): m is NonNullable<typeof m> => Boolean(m));
+        if (matched.length > 0) {
+          blocks.push(
+            '## Configured MCP Connectors (prompt metadata only — live tool server attached only on MCP-capable drivers)\n' +
+              matched
+                .map((m) => {
+                  const target = m.transport === 'http' ? m.url || '' : [m.command, ...(m.args ?? [])].filter(Boolean).join(' ');
+                  return `- **${m.name}** (\`${m.id}\`, ${m.transport}${target ? ` · \`${target}\`` : ''}): ${m.description}`;
+                })
+                .join('\n'),
+          );
+        }
+      }
+      return blocks.length > 0 ? `\n\n${blocks.join('\n\n')}` : '';
+    };
+
+    const mcpServersForSession: McpServerInjection[] = fs.existsSync(MCP_SERVER_SCRIPT)
+      ? [
+          {
+            name: 'software-factory-mcp',
+            command: process.execPath,
+            args: [
+              MCP_SERVER_SCRIPT,
+              '--repo',
+              proj.repoPath,
+              '--project',
+              task.projectId,
+              '--task',
+              taskId,
+              '--stage',
+              stage.id,
+            ],
+          },
+        ]
+      : [];
+
     // Parallel Sub-Agent Review Lanes (fresh-context reviewers running side-by-side)
-    const enabledSubagents = (stage.subagents ?? []).filter((s) => s.enabled);
     if (
       stage.kind === 'review' &&
       stage.executionMode === 'parallel_subagents' &&
       enabledSubagents.length > 0 &&
       !effectiveSteer
     ) {
-      const lanes = enabledSubagents.slice(0, 2);
+      const lanes = enabledSubagents.slice(0, 4);
       const laneErrors: string[] = [];
-      await Promise.all(
-        lanes.map(async (sub) => {
-          const laneBench: AgentBenchEntry = sub.modelOverride
-            ? { ...benchEntry, model: sub.modelOverride }
-            : benchEntry;
-          const laneDriver = createDriverForBenchEntry(laneBench, this.supervisor, this.store);
-          const laneAttempt = makeId(`lane-${sub.id.slice(0, 6)}`);
-          const lanePacked = packKvCachePrompt({
-            roleSystemPrompt: `You are the "${sub.name}" specialist reviewer.\n${sub.instructions}`,
-            staticTools: [{ name: 'repo_map', description: 'Inspect repository symbol map' }],
-            repoMapRendered: repoMap.rendered,
-            baseCommit,
-            pinnedTasteRules: tasteRules,
-            scopedRules,
-            task,
-            turnInstruction: `${sub.instructions}\nThe full Git Diff and Repository Map are already included above/below. Do NOT run shell commands or modify files — reply directly in concise Markdown with concrete findings (or "No blocking issues found") and a clear recommendation: Approve or Request Changes.${diffContext}`,
-          });
+      const laneBlockers: string[] = [];
+      const laneSummaries: string[] = [];
+      const laneDriverSet = new Set<AgentDriver>();
+      this.runningDrivers.set(taskId, {
+        stageId: stage.id,
+        benchIndex: startIdx,
+        agentId: benchEntry.id,
+        drivers: laneDriverSet,
+      });
+      this.hooks.broadcast('state.changed', { reason: 'agent.running', taskId });
 
-          const unsubLane = laneDriver.onEvent((ev) => {
-            ledger.recordEvent(ev);
-            if (ev.payload.type === 'telemetry.usage') {
-              const total = ev.payload.inputTokens + ev.payload.outputTokens;
-              this.store.addTaskUsage(taskId, total, ev.payload.costUsd ?? 0);
-              this.hooks.usageMonitor?.recordUsageTelemetry({
-                cliId: laneBench.id,
-                model: laneBench.model,
+      try {
+        await Promise.all(
+          lanes.map(async (sub) => {
+            const requestedSubModel = sub.model || (sub as { modelOverride?: string }).modelOverride;
+            const laneBench: AgentBenchEntry = requestedSubModel
+              ? { ...benchEntry, model: requestedSubModel }
+              : benchEntry;
+            const laneDriver = createDriverForBenchEntry(laneBench, this.supervisor, this.store);
+            laneDriverSet.add(laneDriver);
+            const laneAttempt = makeId(`lane-${sub.id.slice(0, 6)}`);
+            const subSkillMcpCtx = formatSkillsAndMcps(
+              sub.skillIds?.length ? sub.skillIds : stage.skillIds,
+              sub.mcpConnectorIds?.length ? sub.mcpConnectorIds : stage.mcpConnectorIds,
+            );
+            const lanePacked = packKvCachePrompt({
+              roleSystemPrompt: `You are the "${sub.name}" specialist reviewer.\n${sub.instructions}${subSkillMcpCtx}`,
+              staticTools: [{ name: 'repo_map', description: 'Inspect repository symbol map' }],
+              repoMapRendered: repoMap.rendered,
+              baseCommit,
+              pinnedTasteRules: tasteRules,
+              scopedRules,
+              task,
+              turnInstruction: `${sub.instructions}\nThe full Git Diff and Repository Map are already included above/below. Do NOT run shell commands or modify files — reply directly in concise Markdown with concrete findings (or "No blocking issues found") and a clear recommendation: Approve or Request Changes.${diffContext}`,
+            });
+
+            let laneText = '';
+            let laneFailed: string | null = null;
+            const unsubLane = laneDriver.onEvent((ev) => {
+              ledger.recordEvent(ev);
+              if (ev.payload.type === 'telemetry.usage') {
+                // Note: store.appendEvent() already updates spent_tokens/spent_usd once (single source of truth)
+                this.hooks.usageMonitor?.recordUsageTelemetry({
+                  cliId: laneBench.id,
+                  model: laneBench.model,
+                  taskId,
+                  stageId: stage.id,
+                  inputTokens: ev.payload.inputTokens,
+                  outputTokens: ev.payload.outputTokens,
+                  cacheReadTokens: ev.payload.cacheReadTokens,
+                  costUsd: ev.payload.costUsd,
+                });
+              } else if (ev.payload.type === 'rate_limit.signal') {
+                this.hooks.usageMonitor?.recordWireRateLimitSignal(
+                  laneBench.id,
+                  ev.payload as Parameters<CliUsageMonitor['recordWireRateLimitSignal']>[1],
+                );
+              } else if (ev.payload.type === 'message.assistant.completed') {
+                laneText = ev.payload.text;
+              }
+              this.hooks.broadcast('task.event', { taskId, event: ev });
+              if (ev.payload.type === 'attempt.ended' && ev.payload.reason === 'error') {
+                laneFailed = ev.payload.error?.message ?? 'failed';
+              }
+            });
+
+            try {
+              await laneDriver.startSession({
                 taskId,
                 stageId: stage.id,
-                inputTokens: ev.payload.inputTokens,
-                outputTokens: ev.payload.outputTokens,
-                cacheReadTokens: ev.payload.cacheReadTokens,
-                costUsd: ev.payload.costUsd,
+                attemptId: laneAttempt,
+                laneId: sub.id,
+                cwd: wt.worktreePath,
+                baseCommit,
+                binary: laneBench.binary,
+                args: laneBench.args,
+                agentName: sub.name,
+                model: laneBench.model,
+                allowedPaths: task.allowedPaths,
+                forbiddenPaths: task.forbiddenPaths,
+                extraEnv: wt.runtime.env,
+                mcpServers: mcpServersForSession,
+                ...(laneDriver instanceof AgyNativeDriver ? { agyMode: 'plan' as const, skipPermissions: false } : {}),
               });
-            } else if (ev.payload.type === 'rate_limit.signal') {
-              this.hooks.usageMonitor?.recordWireRateLimitSignal(
-                laneBench.id,
-                ev.payload as Parameters<CliUsageMonitor['recordWireRateLimitSignal']>[1],
-              );
+              await laneDriver.sendTurn(lanePacked.fullPrompt);
+            } catch (err) {
+              laneFailed = err instanceof Error ? err.message : String(err);
+            } finally {
+              unsubLane();
+              laneDriverSet.delete(laneDriver);
+              await laneDriver.stop();
             }
-            this.hooks.broadcast('task.event', { taskId, event: ev });
-            if (ev.payload.type === 'attempt.ended' && ev.payload.reason === 'error') {
-              laneErrors.push(`${sub.name}: ${ev.payload.error?.message ?? 'failed'}`);
+
+            if (laneFailed) {
+              laneErrors.push(`${sub.name}: ${laneFailed}`);
+              laneSummaries.push(`- **${sub.name}**: ERROR — ${laneFailed}`);
+            } else {
+              const blocker = detectLaneBlockingVerdict(laneText, sub.blocksMergeOnSeverity);
+              if (blocker) {
+                laneBlockers.push(`${sub.name}: ${blocker}`);
+                laneSummaries.push(`- **${sub.name}**: BLOCKED — ${blocker}`);
+              } else {
+                laneSummaries.push(`- **${sub.name}**: APPROVED`);
+              }
             }
-          });
+          }),
+        );
+      } finally {
+        this.runningDrivers.delete(taskId);
+      }
 
-          try {
-            await laneDriver.startSession({
-              taskId,
-              stageId: stage.id,
-              attemptId: laneAttempt,
-              laneId: sub.id,
-              cwd: wt.worktreePath,
-              baseCommit,
-              binary: laneBench.binary,
-              args: laneBench.args,
-              agentName: sub.name,
-              model: laneBench.model,
-              allowedPaths: task.allowedPaths,
-              forbiddenPaths: task.forbiddenPaths,
-              extraEnv: wt.runtime.env,
-              ...(laneDriver instanceof AgyNativeDriver ? { agyMode: 'plan' as const, skipPermissions: false } : {}),
-            });
-            await laneDriver.sendTurn(lanePacked.fullPrompt);
-          } catch (err) {
-            laneErrors.push(`${sub.name}: ${err instanceof Error ? err.message : String(err)}`);
-          } finally {
-            unsubLane();
-            await laneDriver.stop();
-          }
-        }),
-      );
-
-      if (laneErrors.length === lanes.length) {
+      const summaryMd = laneSummaries.join('\n');
+      if (laneErrors.length > 0 || laneBlockers.length > 0) {
+        const isError = laneErrors.length > 0;
+        const details = [...laneErrors, ...laneBlockers].join('\n');
         this.store.openEscalation({
           id: makeId('esc'),
           taskId,
           stageId: stage.id,
-          kind: 'circuit_breaker',
+          kind: isError ? 'circuit_breaker' : 'review_limit',
           glowKind: 'rose_alert',
-          title: 'Parallel Review Sub-Agents Failed',
-          promptMd: laneErrors.join('\n'),
-          options: [{ id: 'retry', label: 'Retry Review', recommended: true }],
+          title: isError
+            ? `Review Incomplete (${laneErrors.length}/${lanes.length} Lane Error${laneErrors.length === 1 ? '' : 's'})`
+            : `Review Requested Changes (${laneBlockers.length}/${lanes.length} Blocking Lane${laneBlockers.length === 1 ? '' : 's'})`,
+          promptMd: `${summaryMd}\n\n${details}`,
+          options: [
+            { id: 'bounce_build', label: 'Bounce Back to Build', recommended: true },
+            { id: 'retry', label: 'Retry Review' },
+          ],
         });
         this.store.updateTaskStatus(taskId, 'waiting_human', stage.id);
-        this.hooks.broadcast('state.changed', { reason: 'stage.error', taskId });
+        this.hooks.broadcast('state.changed', {
+          reason: isError ? 'stage.error' : 'review.changes_requested',
+          taskId,
+          stageId: stage.id,
+        });
         return;
       }
 
@@ -702,8 +1061,7 @@ export class RealTaskExecutor {
         kind: 'deploy_gate',
         glowKind: 'indigo_gate',
         title: `Review Complete (${lanes.length} Parallel Specialists) — Ready to Merge`,
-        promptMd:
-          '0-Token Pre-Gate passed and parallel specialist reviewers finished inspecting the diff. Approve to run Serialized Rebase-and-Verify Merge Queue.',
+        promptMd: `0-Token Pre-Gate passed and all ${lanes.length} specialist reviewers approved.\n\n${summaryMd}`,
         options: [
           { id: 'approve', label: 'Approve & Merge to Branch', recommended: true },
           { id: 'bounce_build', label: 'Bounce Back to Build' },
@@ -714,8 +1072,9 @@ export class RealTaskExecutor {
       return;
     }
 
+    const stageSkillMcpCtx = formatSkillsAndMcps(stage.skillIds, stage.mcpConnectorIds);
     const packed = packKvCachePrompt({
-      roleSystemPrompt: stage.instructions || `You are executing SDLC stage "${stage.name}".`,
+      roleSystemPrompt: `${stage.instructions || `You are executing SDLC stage "${stage.name}".`}${stageSkillMcpCtx}`,
       staticTools: [
         { name: 'repo_map', description: 'Inspect repository symbol map' },
         { name: 'memory_query', description: 'Search project memory rules' },
@@ -730,7 +1089,12 @@ export class RealTaskExecutor {
     });
 
     const driver = createDriverForBenchEntry(benchEntry, this.supervisor, this.store);
-    this.runningDrivers.set(taskId, { driver, stageId: stage.id, benchIndex: startIdx });
+    this.runningDrivers.set(taskId, {
+      stageId: stage.id,
+      benchIndex: startIdx,
+      agentId: benchEntry.id,
+      drivers: new Set([driver]),
+    });
     this.hooks.broadcast('state.changed', { reason: 'agent.running', taskId });
 
     let hitHard429 = false;
@@ -740,8 +1104,7 @@ export class RealTaskExecutor {
     const unsub = driver.onEvent((ev) => {
       ledger.recordEvent(ev);
       if (ev.payload.type === 'telemetry.usage') {
-        const total = ev.payload.inputTokens + ev.payload.outputTokens;
-        this.store.addTaskUsage(taskId, total, ev.payload.costUsd ?? 0);
+        // Note: store.appendEvent() already updates spent_tokens/spent_usd once (single source of truth)
         this.hooks.usageMonitor?.recordUsageTelemetry({
           cliId: benchEntry.id,
           model: benchEntry.model,
@@ -778,10 +1141,13 @@ export class RealTaskExecutor {
     });
 
     try {
+      const settings = this.store.getGlobalSettings<{ autoApproveBuildTools?: boolean }>();
+      const autoApproveBuildTools = settings?.autoApproveBuildTools !== false;
       const agyMode: 'plan' | 'accept-edits' | 'auto' =
         opts?.modeOverride ?? (stage.kind === 'plan' || stage.kind === 'review' ? 'plan' : 'accept-edits');
+      // Only pass --dangerously-skip-permissions when user has not opted out via Settings.autoApproveBuildTools = false
       const skipPermissions =
-        agyMode === 'auto' || (stage.kind === 'build' && agyMode !== 'plan');
+        autoApproveBuildTools && (agyMode === 'auto' || (stage.kind === 'build' && agyMode !== 'plan'));
 
       await driver.startSession({
         taskId,
@@ -796,6 +1162,7 @@ export class RealTaskExecutor {
         allowedPaths: task.allowedPaths,
         forbiddenPaths: task.forbiddenPaths,
         extraEnv: wt.runtime.env,
+        mcpServers: mcpServersForSession,
         ...(driver instanceof AgyNativeDriver
           ? {
               agyMode,
@@ -822,12 +1189,18 @@ export class RealTaskExecutor {
     if (stage.kind === 'build') {
       const freshDiff = this.getLiveWorktreeDiff(taskId);
       if (freshDiff.files.length > 0) {
+        const capped = capDiffFilesForEvent(freshDiff.files);
         this.appendAndBroadcast(
           taskId,
           stage.id,
           attemptId,
           { kind: 'system' },
-          { type: 'diff.updated', baseCommit, files: freshDiff.files },
+          {
+            type: 'diff.updated',
+            baseCommit,
+            files: capped.files,
+            ...(capped.truncated ? { truncated: true } : {}),
+          },
         );
       }
     }
@@ -861,7 +1234,7 @@ export class RealTaskExecutor {
           handoffPath: ho.markdownPath,
         },
       );
-      void this.executeStage(taskId, stage.id, {
+      this.launchStageBackground(taskId, stage.id, {
         benchIndex: startIdx + 1,
         handoffMarkdown: ho.markdown,
       });
@@ -943,7 +1316,7 @@ export class RealTaskExecutor {
             // ok if no file edits
           }
         }
-        void this.executeStage(taskId, next.id);
+        this.launchStageBackground(taskId, next.id);
         return;
       }
       this.store.updateTaskStatus(taskId, 'waiting_human', stage.id);
@@ -956,8 +1329,13 @@ export class RealTaskExecutor {
     const running = this.runningDrivers.get(taskId);
     if (!running) return false;
     this.runningDrivers.delete(taskId);
-    await running.driver.abort();
-    await running.driver.stop();
+    const activeDrivers = Array.from(running.drivers);
+    await Promise.allSettled(
+      activeDrivers.map(async (d) => {
+        await d.abort();
+        await d.stop();
+      }),
+    );
     this.store.updateTaskStatus(taskId, 'paused_recoverable', running.stageId);
     this.hooks.broadcast('state.changed', { reason: 'task.aborted', taskId });
     return true;
@@ -971,6 +1349,16 @@ export class RealTaskExecutor {
 
     const prevRunning = this.runningDrivers.get(taskId);
     const nextIdx = (prevRunning?.benchIndex ?? 0) + 1;
+    const prevEvents = this.store.listEvents(taskId);
+    const lastAgentActor = [...prevEvents]
+      .reverse()
+      .find((e) => e.actor.kind === 'agent' && (e.actor.agentName || e.actor.driver))?.actor;
+    const fromAgent =
+      prevRunning?.agentId ||
+      lastAgentActor?.agentName ||
+      lastAgentActor?.driver ||
+      'unknown';
+
     await this.abortTask(taskId);
 
     const worktrees = new WorktreeManager(proj.repoPath, this.store);
@@ -978,7 +1366,7 @@ export class RealTaskExecutor {
     const baseCommit = task.baseCommit || wt.baseCommit;
     const serializer = new HandoffSerializer(proj.repoPath, worktrees, this.store);
     const ledger = new TaskExecutionLedger();
-    for (const ev of this.store.listEvents(taskId)) ledger.recordEvent(ev);
+    for (const ev of prevEvents) ledger.recordEvent(ev);
 
     const pipeline = this.sdlc.ensureDefaultPipeline(task.projectId);
     const stage = pipeline.stages.find((s) => s.id === task.currentStageId) ?? pipeline.stages[0]!;
@@ -989,7 +1377,7 @@ export class RealTaskExecutor {
       task,
       stageId: stage.id,
       fromAttemptId: makeId('swap'),
-      fromAgent: 'previous-agent',
+      fromAgent,
       reason: 'Manual agent swap requested by user',
       baseCommit,
       worktreeBranch: wt.branch,
@@ -1013,7 +1401,7 @@ export class RealTaskExecutor {
       },
     );
 
-    void this.executeStage(taskId, stage.id, { benchIndex: nextIdx, handoffMarkdown: ho.markdown });
+    this.launchStageBackground(taskId, stage.id, { benchIndex: nextIdx, handoffMarkdown: ho.markdown });
     return {
       checkpointSha: ho.packet.checkpointCommit,
       nextAgent: targetBench?.id ?? 'agy',
@@ -1033,12 +1421,18 @@ export class RealTaskExecutor {
     // Persist final diff snapshot before worktree gets pruned on merge
     const preMergeDiff = this.getLiveWorktreeDiff(taskId);
     if (preMergeDiff.files.length > 0) {
+      const capped = capDiffFilesForEvent(preMergeDiff.files);
       this.appendAndBroadcast(
         taskId,
         task.currentStageId,
         makeId('diff'),
         { kind: 'system' },
-        { type: 'diff.updated', baseCommit, files: preMergeDiff.files },
+        {
+          type: 'diff.updated',
+          baseCommit,
+          files: capped.files,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
       );
     }
 
@@ -1049,12 +1443,24 @@ export class RealTaskExecutor {
     }
 
     const pipeline = this.sdlc.ensureDefaultPipeline(task.projectId);
-    const reviewStage = pipeline.stages.find((s) => s.kind === 'review');
-    const mergeQueue = new SerializedMergeQueue(proj.repoPath, worktrees, this.store);
+    const verificationCommands: PreGateCommand[] = [];
+    const seenCmd = new Set<string>();
+    for (const s of pipeline.stages) {
+      if (!s.enabled) continue;
+      if (s.id === 'gate' || s.kind === 'review' || (s.kind === 'custom' && (s.preGateCommands?.length ?? 0) > 0)) {
+        for (const cmd of s.preGateCommands ?? []) {
+          const key = `${cmd.name}\0${cmd.command}`;
+          if (seenCmd.has(key)) continue;
+          seenCmd.add(key);
+          verificationCommands.push(cmd);
+        }
+      }
+    }
+    const mergeQueue = this.getMergeQueue(task.projectId, proj.repoPath, worktrees);
 
     const result = await mergeQueue.enqueue({
       taskId,
-      verificationCommands: reviewStage?.preGateCommands ?? [],
+      verificationCommands,
     });
 
     for (const esc of this.store.listOpenEscalations(taskId)) {
@@ -1151,10 +1557,27 @@ export class RealTaskExecutor {
         .split(/\r?\n/)
         .filter((f) => f && !f.startsWith('.factory/'));
 
+      const realWorktreeRoot = fs.realpathSync(task.worktreePath);
       for (const rel of untracked) {
         if (files.some((x) => x.path === rel)) continue;
-        const abs = `${task.worktreePath}/${rel}`;
-        const content = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8').slice(0, 12_000) : '';
+        const abs = path.join(task.worktreePath, rel);
+        let lstat: fs.Stats;
+        try {
+          lstat = fs.lstatSync(abs);
+        } catch {
+          continue;
+        }
+        // Block symlinks and non-regular files to prevent /diff exfiltration outside the worktree
+        if (!lstat.isFile() || lstat.isSymbolicLink()) continue;
+        let realTarget: string;
+        try {
+          realTarget = fs.realpathSync(abs);
+        } catch {
+          continue;
+        }
+        if (!realTarget.startsWith(realWorktreeRoot + path.sep)) continue;
+
+        const content = fs.readFileSync(realTarget, 'utf8').slice(0, 12_000);
         const lines = content.split(/\r?\n/);
         files.push({
           path: rel,

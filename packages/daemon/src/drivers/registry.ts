@@ -1,5 +1,6 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AgentBenchEntry, DriverKind } from '../../../schemas/src/index.ts';
 import type { FactoryStore } from '../db/store.ts';
 import type { ProcessSupervisor } from '../process/supervisor.ts';
@@ -9,8 +10,11 @@ import { ClaudeNativeDriver } from './claude-native.ts';
 import { CodexNativeDriver } from './codex-native.ts';
 import type { AgentDriver } from './types.ts';
 
-const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 30 * 60_000; // 30 minutes
+const FAILED_CACHE_TTL_MS = 60_000; // Retry failed/timed-out probes after 1 minute
+const VERSION_PROBE_SYNC_TIMEOUT_MS = 3_000;
+const VERSION_PROBE_ASYNC_TIMEOUT_MS = 4_000;
+const MODELS_PROBE_TIMEOUT_MS = 5_000;
 
 export interface AvailableModel {
   id: string;
@@ -99,17 +103,118 @@ const CLI_PROBES: CliProbeSpec[] = [
 ];
 
 function resolveBinary(bin: string): string | null {
-  if (bin.includes('/')) return bin;
-  try {
-    const out = execFileSync('which', [bin], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2000,
-    }).trim();
-    return out || null;
-  } catch {
-    return null;
+  if (bin.includes('/')) {
+    try {
+      fs.accessSync(bin, fs.constants.X_OK);
+      return bin;
+    } catch {
+      return null;
+    }
   }
+  const envPath = process.env.PATH ?? '';
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, bin);
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // continue scanning PATH
+    }
+  }
+  return null;
+}
+
+function runBoundedExecFile(
+  binPath: string,
+  args: string[],
+  timeoutMs: number,
+  maxBuffer = 1024 * 1024,
+): Promise<{ stdout: string; stderr: string } | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    const child = spawn(binPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    const pid = child.pid;
+
+    const killGroup = () => {
+      if (pid && pid > 1) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+    };
+
+    const finish = (result: { stdout: string; stderr: string } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      killGroup();
+      finish(null);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes <= maxBuffer) {
+        stdoutChunks.push(chunk);
+      } else {
+        killGroup();
+        finish(null);
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.byteLength;
+      if (stderrBytes <= maxBuffer) stderrChunks.push(chunk);
+    });
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+
+    child.once('error', () => {
+      killGroup();
+      finish(null);
+    });
+
+    child.once('close', (code) => {
+      if (code !== 0) {
+        finish(null);
+      } else {
+        finish({
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        });
+      }
+    });
+  });
 }
 
 function probeVersionSync(binPath: string, args: string[]): string | null {
@@ -117,7 +222,8 @@ function probeVersionSync(binPath: string, args: string[]): string | null {
     const out = execFileSync(binPath, args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 15_000,
+      timeout: VERSION_PROBE_SYNC_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
     }).trim();
     const firstLine = out.split(/\r?\n/)[0]?.trim();
     return firstLine || null;
@@ -127,17 +233,10 @@ function probeVersionSync(binPath: string, args: string[]): string | null {
 }
 
 async function probeVersionAsync(binPath: string, args: string[]): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync(binPath, args, {
-      encoding: 'utf8',
-      timeout: 15_000,
-      maxBuffer: 1024 * 1024,
-    });
-    const firstLine = stdout.trim().split(/\r?\n/)[0]?.trim();
-    return firstLine || null;
-  } catch {
-    return null;
-  }
+  const res = await runBoundedExecFile(binPath, args, VERSION_PROBE_ASYNC_TIMEOUT_MS);
+  if (!res) return null;
+  const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim();
+  return firstLine || null;
 }
 
 function parseAgyModelsOutput(out: string): AvailableModel[] {
@@ -256,15 +355,9 @@ export async function warmCliAndModelCacheAsync(
     const models: AvailableModel[] = [];
     const agy = clis.find((c) => c.id === 'agy' && c.found && c.resolvedPath);
     if (agy?.resolvedPath) {
-      try {
-        const { stdout } = await execFileAsync(agy.resolvedPath, ['models'], {
-          encoding: 'utf8',
-          timeout: 30_000,
-          maxBuffer: 2 * 1024 * 1024,
-        });
-        models.push(...parseAgyModelsOutput(stdout));
-      } catch {
-        // Leave empty so a subsequent refresh can retry rather than caching []
+      const res = await runBoundedExecFile(agy.resolvedPath, ['models'], MODELS_PROBE_TIMEOUT_MS, 2 * 1024 * 1024);
+      if (res) {
+        models.push(...parseAgyModelsOutput(res.stdout));
       }
     }
     appendStaticModelsForOtherClis(clis, models);
@@ -308,7 +401,8 @@ export function listAvailableModels(opts?: boolean | { fast?: boolean; forceRefr
       const out = execFileSync(agy.resolvedPath, ['models'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 30_000,
+        timeout: MODELS_PROBE_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
       });
       models.push(...parseAgyModelsOutput(out));
     } catch {
@@ -319,6 +413,9 @@ export function listAvailableModels(opts?: boolean | { fast?: boolean; forceRefr
 
   if (models.length > 0 || !agy) {
     cachedModels = { at: Date.now(), items: models };
+  } else {
+    // Cache fallback briefly so repeated calls don't stall on a slow CLI binary
+    cachedModels = { at: Date.now() - (CACHE_TTL_MS - FAILED_CACHE_TTL_MS), items: models };
   }
   return models;
 }

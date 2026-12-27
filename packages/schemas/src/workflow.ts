@@ -34,13 +34,45 @@ export const SubAgentSpecSchema = s.object({
   id: s.string({ nonEmpty: true }),
   name: s.string({ nonEmpty: true }),
   enabled: s.boolean().default(true),
+  model: s.string().optional(),
+  cliId: s.string().optional(),
   instructions: s.string().default(''),
   contextScope: s.enumOf(['diff_only', 'diff_and_contract', 'full_worktree'] as const).default('diff_and_contract'),
   skillIds: s.array(s.string()).default([]),
   mcpConnectorIds: s.array(s.string()).default([]),
   blocksMergeOnSeverity: s.enumOf(['critical', 'high', 'medium', 'none'] as const).default('high'),
-});
+}).passthrough();
 export type SubAgentSpec = Infer<typeof SubAgentSpecSchema>;
+
+export const SkillSpecSchema = s.object({
+  id: s.string({ nonEmpty: true }),
+  name: s.string({ nonEmpty: true }),
+  description: s.string().default(''),
+  instructions: s.string().default(''),
+  sourcePath: s.string().optional(),
+  tags: s.array(s.string()).default([]),
+  enabled: s.boolean().default(true),
+  builtIn: s.boolean().default(false),
+  createdAt: s.string().optional(),
+  updatedAt: s.string().optional(),
+}).passthrough();
+export type SkillSpec = Infer<typeof SkillSpecSchema>;
+
+export const McpConnectorSpecSchema = s.object({
+  id: s.string({ nonEmpty: true }),
+  name: s.string({ nonEmpty: true }),
+  description: s.string().default(''),
+  transport: s.enumOf(['stdio', 'http'] as const).default('stdio'),
+  command: s.string().optional(),
+  args: s.array(s.string()).default([]),
+  url: s.string().optional(),
+  envKeys: s.array(s.string()).default([]),
+  enabled: s.boolean().default(true),
+  builtIn: s.boolean().default(false),
+  createdAt: s.string().optional(),
+  updatedAt: s.string().optional(),
+}).passthrough();
+export type McpConnectorSpec = Infer<typeof McpConnectorSpecSchema>;
 
 export const GateRuleSchema = s.object({
   mode: s.enumOf(['auto', 'always_human', 'conditional_human'] as const).default('auto'),
@@ -91,7 +123,7 @@ export const WorkflowConfigSchema = s.object({
   schemaVersion: s.literal(1).default(1),
   id: s.string({ nonEmpty: true }),
   name: s.string({ nonEmpty: true }),
-  preset: s.enumOf(['solo', 'production', 'strict', 'custom'] as const).default('production'),
+  preset: s.enumOf(['solo', 'production', 'strict', 'zazen_factory', 'custom'] as const).default('production'),
   entryStageId: s.string({ nonEmpty: true }),
   stages: s.array(StageSpecSchema, { min: 1 }),
   edges: s.array(RoutingEdgeSchema).default([]),

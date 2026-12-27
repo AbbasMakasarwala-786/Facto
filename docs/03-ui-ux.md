@@ -1,5 +1,7 @@
 # 03 — UI / UX Design
 
+> **Status (`v0.1.0`) — Living Design / Vision Doc:** **Shipped in `v0.1.0`:** zero-build desktop web control plane (`packages/web`, vanilla HTML/CSS/JS) with task board, live agent chats, diff viewer, Usage telemetry, Memory inspector, Settings (Skills, MCP, `--dangerously-skip-permissions` toggle), and Zero-YAML Visual Workflow Studio (`zazen_factory` 6-stage default). **`[Roadmap]`:** Mobile PWA & Decisions Inbox push notifications, Voice-to-Taste steering, Playwright UAT screenshot previews, Post-Deploy Grafana/Sentry sparklines, Dreaming Digest banner, and React/Vite migration.
+
 ## Core UX Philosophy
 
 1. **Assembly Line Over Terminal Chaos:** Users should never have to watch 10 scrolling terminal panes. The default interface is a clean **SDLC Assembly Line** where raw agent streams are one click away when you want to inspect, not forced in your face.

@@ -70,6 +70,18 @@ function fail(path: string, message: string): SafeParseResult<never> {
   return { success: false, issues: [{ path, message }] };
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function setSafeProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (UNSAFE_OBJECT_KEYS.has(key)) return;
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function joinPath(base: string, key: string | number): string {
   if (!base) return String(key);
   return typeof key === 'number' ? `${base}[${key}]` : `${base}.${key}`;
@@ -163,8 +175,9 @@ export const s = {
       const out: Record<string, V> = {};
       const issues: ValidationIssue[] = [];
       for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+        if (UNSAFE_OBJECT_KEYS.has(k)) continue;
         const res = valueSchema._parse(v, joinPath(path, k));
-        if (res.success) out[k] = res.data;
+        if (res.success) setSafeProp(out, k, res.data);
         else issues.push(...res.issues);
       }
       return issues.length > 0 ? { success: false, issues } : { success: true, data: out };
@@ -181,12 +194,19 @@ export const s = {
         return fail(path, 'expected object');
       }
       const src = input as Record<string, unknown>;
-      const out: Record<string, unknown> = allowExtra ? { ...src } : {};
+      const out: Record<string, unknown> = {};
+      if (allowExtra) {
+        for (const [k, v] of Object.entries(src)) {
+          setSafeProp(out, k, v);
+        }
+      }
       const issues: ValidationIssue[] = [];
       for (const [key, fieldSchema] of Object.entries(shape)) {
-        const res = fieldSchema._parse(src[key], joinPath(path, key));
+        if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+        const rawVal = Object.hasOwn(src, key) ? src[key] : undefined;
+        const res = fieldSchema._parse(rawVal, joinPath(path, key));
         if (res.success) {
-          if (res.data !== undefined) out[key] = res.data;
+          if (res.data !== undefined) setSafeProp(out, key, res.data);
         } else {
           issues.push(...res.issues);
         }
@@ -218,8 +238,9 @@ export const s = {
       if (typeof input !== 'object' || input === null || Array.isArray(input)) {
         return fail(path, 'expected object for discriminated union');
       }
-      const tag = (input as Record<string, unknown>)[key];
-      if (typeof tag !== 'string' || !(tag in map)) {
+      const src = input as Record<string, unknown>;
+      const tag = Object.hasOwn(src, key) ? src[key] : undefined;
+      if (typeof tag !== 'string' || !Object.hasOwn(map, tag)) {
         return fail(
           joinPath(path, key),
           `unknown discriminator "${String(tag)}", expected one of [${Object.keys(map).join(', ')}]`,

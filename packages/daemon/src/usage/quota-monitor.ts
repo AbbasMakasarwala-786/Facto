@@ -1,6 +1,5 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { promisify } from 'node:util';
 import type {
   CliQuotaSnapshotRecord,
   CliQuotaWindowRecord,
@@ -11,7 +10,87 @@ import { detectInstalledClis, type DetectedCli } from '../drivers/registry.ts';
 import { makeId } from '../drivers/types.ts';
 import { buildSanitizedEnv, pickDriverAuthEnv } from '../process/supervisor.ts';
 
-const execFileAsync = promisify(execFile);
+function runBoundedAgyUsage(
+  binPath: string,
+  env: Record<string, string>,
+  timeoutMs = 5_000,
+): Promise<{ stdout: string; stderr: string; timedOut: boolean; error: string | null }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const maxBytes = 1024 * 1024;
+
+    const child = spawn(binPath, ['usage', '--json'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    const pid = child.pid;
+
+    const killGroup = () => {
+      if (pid && pid > 1) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+    };
+
+    const finish = (res: { stdout: string; stderr: string; timedOut: boolean; error: string | null }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      killGroup();
+      finish({ stdout: '', stderr: '', timedOut: true, error: 'agy usage probe timed out' });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes <= maxBytes) stdoutChunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.byteLength;
+      if (stderrBytes <= maxBytes) stderrChunks.push(chunk);
+    });
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+
+    child.once('error', (err) => {
+      killGroup();
+      finish({ stdout: '', stderr: '', timedOut: false, error: err.message });
+    });
+    child.once('close', (code) => {
+      finish({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        timedOut: false,
+        error: code === 0 ? null : `agy usage exited with code ${code ?? 'null'}`,
+      });
+    });
+  });
+}
 
 export interface CliUsageEntry {
   id: string;
@@ -74,12 +153,19 @@ export function parseResetTimeFromText(
     }
   }
 
-  // 2. `retry-after: 120` / `retry_after=300` / `retryAfter: 60`
-  const retryHeader = s.match(/retry[-_\s]?after[:=\s]+(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?\b/i);
+  // 2. `retry-after: 120` / `retry-after: 300ms` / `retry_after=300` / `retryAfter: 60`
+  const retryHeader = s.match(/retry[-_\s]?after[:=\s]+(\d+(?:\.\d+)?)\s*(ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?\b/i);
   if (retryHeader?.[1]) {
     const val = Number(retryHeader[1]);
     const unit = (retryHeader[2] ?? 's').toLowerCase();
-    const mult = unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1;
+    const mult =
+      unit.startsWith('ms') || unit.startsWith('msec') || unit.startsWith('milli')
+        ? 0.001
+        : unit.startsWith('h')
+          ? 3600
+          : unit.startsWith('m')
+            ? 60
+            : 1;
     const sec = Math.max(1, Math.ceil(val * mult));
     return { resetsAt: new Date(nowMs + sec * 1000).toISOString(), retryAfterSec: sec };
   }
@@ -319,17 +405,50 @@ async function probeCodexRateLimits(binaryPath: string): Promise<Omit<CliQuotaSn
     const child = spawn(binaryPath, ['app-server'], {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
     });
+    const pid = child.pid;
+    child.stdin?.on('error', () => {});
+    child.stderr?.on('data', () => {});
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (pid && pid > 1) {
+        try {
+          process.kill(-pid, sig);
+        } catch {
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     const finish = (res: Omit<CliQuotaSnapshotRecord, 'cliId' | 'updatedAt'>) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      rl.close();
+      killGroup('SIGTERM');
+      killTimer = setTimeout(() => {
+        killGroup('SIGKILL');
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      }, 500);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+      child.unref();
       resolve(res);
     };
 
@@ -339,11 +458,11 @@ async function probeCodexRateLimits(binaryPath: string): Promise<Omit<CliQuotaSn
         status: 'ready',
         windows: [],
         note: 'Codex app-server probe timed out — live rate limits will populate on next turn',
-        lastError: null,
+        lastError: 'Codex app-server probe timed out',
       });
-    }, 8000);
+    }, 5_000);
+    if (typeof timer.unref === 'function') timer.unref();
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       let msg: Record<string, unknown>;
       try {
@@ -352,7 +471,17 @@ async function probeCodexRateLimits(binaryPath: string): Promise<Omit<CliQuotaSn
         return;
       }
       if (msg.id === 1 && !msg.error) {
-        child.stdin.write(`${JSON.stringify({ id: 2, method: 'account/rateLimits/read', params: {} })}\n`);
+        try {
+          child.stdin.write(`${JSON.stringify({ id: 2, method: 'account/rateLimits/read', params: {} })}\n`);
+        } catch {
+          finish({
+            authMode: 'unknown',
+            status: 'ready',
+            windows: [],
+            note: 'Codex stdio probe closed early',
+            lastError: 'Codex stdin closed early',
+          });
+        }
       } else if (msg.id === 2) {
         if (msg.error) {
           finish({
@@ -403,7 +532,7 @@ async function probeCodexRateLimits(binaryPath: string): Promise<Omit<CliQuotaSn
         status: 'ready',
         windows: [],
         note: 'Codex stdio probe closed early',
-        lastError: null,
+        lastError: 'Codex stdio probe closed early',
       });
     }
   });
@@ -574,26 +703,28 @@ export class CliUsageMonitor {
     const nowIso = new Date().toISOString();
 
     if (cliId === 'agy') {
-      try {
-        const env = buildSanitizedEnv(pickDriverAuthEnv('agy-native'));
-        const { stdout, stderr } = await execFileAsync(cli.resolvedPath, ['usage', '--json'], {
-          encoding: 'utf8',
-          timeout: 15_000,
-          env,
-        });
-        const parsed = parseAgyUsageOutput(stdout, stderr);
-        const snap: CliQuotaSnapshotRecord = { cliId: 'agy', ...parsed, updatedAt: nowIso };
-        this.store.upsertCliQuotaSnapshot(snap);
-        this.hooks.broadcast?.('usage.updated', { cliId: 'agy', snapshot: snap });
-        return snap;
-      } catch (err) {
-        const execErr = err as { stdout?: string; stderr?: string; message?: string };
-        const parsed = parseAgyUsageOutput(execErr.stdout ?? '', execErr.stderr ?? execErr.message ?? '');
-        const snap: CliQuotaSnapshotRecord = { cliId: 'agy', ...parsed, updatedAt: nowIso };
+      const env = buildSanitizedEnv(pickDriverAuthEnv('agy-native'));
+      const res = await runBoundedAgyUsage(cli.resolvedPath, env, 5_000);
+      if (res.timedOut) {
+        const existing = this.store.getCliQuotaSnapshot('agy');
+        const snap: CliQuotaSnapshotRecord = {
+          cliId: 'agy',
+          authMode: existing?.authMode ?? 'unknown',
+          status: existing?.status ?? 'ready',
+          windows: existing?.windows ?? [],
+          note: 'agy usage probe timed out — preserving last known quota state',
+          lastError: res.error ?? 'agy usage probe timed out',
+          updatedAt: nowIso,
+        };
         this.store.upsertCliQuotaSnapshot(snap);
         this.hooks.broadcast?.('usage.updated', { cliId: 'agy', snapshot: snap });
         return snap;
       }
+      const parsed = parseAgyUsageOutput(res.stdout, res.stderr || res.error || '');
+      const snap: CliQuotaSnapshotRecord = { cliId: 'agy', ...parsed, updatedAt: nowIso };
+      this.store.upsertCliQuotaSnapshot(snap);
+      this.hooks.broadcast?.('usage.updated', { cliId: 'agy', snapshot: snap });
+      return snap;
     }
 
     if (cliId === 'codex') {
