@@ -1684,6 +1684,72 @@ export class FactoryStore {
       }
     }
 
+    // Idempotently seed brainmaxxing-inspired Memory Loop & Principles skills even on existing DBs
+    const memoryLoopSkills: Array<Omit<SkillSpec, 'createdAt' | 'updatedAt'>> = [
+      {
+        id: 'reflect',
+        name: 'Reflect',
+        description: 'Extract durable lessons from task outcomes, failed gates, and human corrections into SQLite Memory (inspired by MIT-licensed poteto/brainmaxxing).',
+        instructions: [
+          'After tasks complete or hit gate failures, run reflect to distill concrete, durable, imperative lessons into SQLite Memory.',
+          'Capture root causes from failed pre-gates, human steer instructions, escalation resolutions, and denied permissions.',
+          'Deduplicate strictly against existing active memory cards and keep every lesson concise (<= 240 chars).',
+        ].join('\n'),
+        tags: ['memory', 'brainmaxxing', 'reflect'],
+        enabled: true,
+        builtIn: true,
+      },
+      {
+        id: 'meditate',
+        name: 'Meditate',
+        description: 'Audit active Memory cards and Skills for duplicates, contradictions, and stale entries (inspired by MIT-licensed poteto/brainmaxxing).',
+        instructions: [
+          'Regularly audit active SQLite Memory cards and enabled Skills for near-duplicates, opposing directives, stale citations, and expired validity windows.',
+          'When applying cleanup, mark duplicate losers as superseded with supersededById pointing to the higher-signal winner — never hard-delete.',
+          'Surface contradictions for human review instead of silently picking a side.',
+        ].join('\n'),
+        tags: ['memory', 'brainmaxxing', 'meditate'],
+        enabled: true,
+        builtIn: true,
+      },
+      {
+        id: 'ruminate',
+        name: 'Ruminate',
+        description: 'Mine historical PM messages and task transcripts for repeated corrections not yet captured as rules (inspired by MIT-licensed poteto/brainmaxxing).',
+        instructions: [
+          'Scan past PM chat messages, steering events, escalations, and gate failures to spot recurring directives appearing two or more times.',
+          'Cluster similar corrections, exclude anything already covered by active Memory cards, and rank candidates by frequency.',
+          'Promote high-frequency patterns into SQLite Memory so future agents stop repeating the same mistakes.',
+        ].join('\n'),
+        tags: ['memory', 'brainmaxxing', 'ruminate'],
+        enabled: true,
+        builtIn: true,
+      },
+      {
+        id: 'engineering-principles',
+        name: 'Engineering Principles',
+        description: 'Compact starter pack of 8 core engineering principles (inspired by MIT-licensed poteto/brainmaxxing).',
+        instructions: [
+          '1. Boundary discipline: Validate and normalize untrusted inputs once at system edges; keep internal contracts strict and clean.',
+          '2. Fix root causes: Diagnose why a bug or gate failure occurs and fix the underlying invariant rather than patching symptoms.',
+          '3. Prove it works: Verify behavior changes with deterministic tests, checks, or direct evidence before claiming completion.',
+          '4. Serialize shared-state mutations: Guard concurrent writes to databases, branches, or shared files behind explicit serialization.',
+          '5. Make operations idempotent: Design retries, seeds, and migrations so re-running them converges safely without duplicating state.',
+          '6. Subtract before adding: Remove dead code, redundant abstractions, and speculative flags before introducing new complexity.',
+          '7. Guard the context window: Pass focused, relevant context and concise summaries instead of dumping raw logs or unrelated files.',
+          '8. Outcome-oriented execution: Anchor every plan, edit, and review to the requested user outcome and measurable acceptance criteria.',
+        ].join('\n'),
+        tags: ['principles', 'brainmaxxing', 'engineering'],
+        enabled: true,
+        builtIn: true,
+      },
+    ];
+    for (const sk of memoryLoopSkills) {
+      if (!this.getSkill(sk.id)) {
+        this.upsertSkill({ ...sk, createdAt: now, updatedAt: now });
+      }
+    }
+
     const mcpCount = Number(
       (this.db.prepare('SELECT COUNT(*) AS c FROM mcp_connectors').get() as { c: number } | undefined)?.c ?? 0,
     );

@@ -25,6 +25,7 @@
 Running coding agents manually breaks down as soon as you hit a rate limit mid-feature or spend reviewer tokens catching broken tests. **Facto** gives you a single local control plane:
 
 - **Product Manager Studio** — Define *what* and *why* in an interactive PM thread backed by persistent SQLite FTS5 Product Memory, then delegate specs straight into tasks.
+- **Memory Loop & Obsidian Vault Export** — Deterministic `reflect`, `meditate`, and `ruminate` tools (plus a starter engineering principles pack inspired by MIT `poteto/brainmaxxing`) keep SQLite memory clean, surface contradictions/duplicates, and export a one-way `[[wikilink]]` vault to `.factory/brain/`.
 - **Visual Workflow Studio** — Drag, connect, and tune your pipeline with zero hand-written YAML.
 - **Isolated Worktrees & 0-Token Gates** — Run every task in its own git worktree and catch failing tests before spending reviewer tokens.
 - **Cross-CLI Quota Relay & Auto-Resume** — Checkpoint worktrees, write `HANDOFF.md`, relay to another CLI, or auto-resume when credits refresh.
@@ -116,7 +117,7 @@ Facto automatically generates a CSPRNG pairing token on non-loopback binds (or p
 | `./bin/facto run "<prompt>" [options]` | Run a task in an isolated worktree across the detected CLI bench (`--paths`, `--task-id`, `--repo`) |
 | `./bin/facto --version` | Print CLI version |
 | `npm run check` | Syntax-check web UI scripts |
-| `npm test` | Run the automated verification suite (**19 tests** across schemas, drivers, worktrees, quota relay, auto-resume, SDLC gates, and workflow persistence) |
+| `npm test` | Run the automated verification suite (**25 tests** across schemas, drivers, worktrees, quota relay, auto-resume, SDLC gates, workflow persistence, and the Memory Loop) |
 
 `./bin/factory` is provided as a compatibility alias for `./bin/facto`.
 

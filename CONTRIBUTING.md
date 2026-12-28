@@ -45,7 +45,7 @@ cd Facto
 # Syntax check web UI scripts
 npm run check
 
-# Run the automated test suite (19 tests)
+# Run the automated test suite (25 tests)
 npm test
 ```
 

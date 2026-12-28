@@ -276,6 +276,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .btn.ghost:hover { background: var(--bg-hover); color: var(--fg); }
 
+.btn:disabled, .bar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 input[type="text"], input[type="number"], input[type="password"], input[type="url"], input[type="email"], textarea, select {
   width: 100%;
   padding: 6px 8px;
@@ -1345,6 +1351,71 @@ textarea { resize: vertical; }
   flex-wrap: wrap;
 }
 .flat-table-row:last-child { border-bottom: 0; }
+
+/* Memory Loop & Obsidian Vault (flat hairlines, no nested cards) */
+.mem-loop-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mem-loop-subtitle {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+.mem-loop-actions {
+  gap: 8px;
+}
+.mem-loop-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mem-loop-result {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mem-loop-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-loop-result-body {
+  display: flex;
+  flex-direction: column;
+}
+.mem-loop-group {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  margin-top: 4px;
+}
+.mem-loop-group:first-child {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+.mem-loop-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  margin-bottom: 2px;
+}
+.mem-loop-text {
+  font-size: 12.5px;
+  color: var(--fg);
+  line-height: 1.45;
+}
+.mem-loop-sub {
+  font-size: 11.5px;
+  margin-top: 2px;
+  line-height: 1.4;
+}
 
 /* Flat 4px Developer Quota / Credit Usage Meter */
 .usage-cli-block {

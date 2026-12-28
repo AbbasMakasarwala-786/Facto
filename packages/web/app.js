@@ -116,6 +116,10 @@ const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" s
 const SVG_DIFF = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 3v4M3 5h4M3 11.5h4M10 3.5h3.5v9H10z" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const SVG_CLOSE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>`;
 const SVG_FLOW = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="4.5" height="4" rx="0.8"/><rect x="10" y="2.5" width="4.5" height="4" rx="0.8"/><rect x="5.8" y="10" width="4.5" height="4" rx="0.8"/><path d="M6 4.5h4M12.2 6.5v2.2c0 1.2-1 1.8-2 2.2M3.8 6.5v2.2c0 1.2 1 1.8 2 2.2"/></svg>`;
+const SVG_REFLECT = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M2.5 8h6.5M2.5 12h4.5" stroke-linecap="round"/><path d="M11.8 9.2v4.3M9.7 11.4H14" stroke-linecap="round"/></svg>`;
+const SVG_MEDITATE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M5.6 8.2l1.6 1.6 3.2-3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const SVG_RUMINATE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 8a5 5 0 0 1 8.5-3.5L13 6M13 8a5 5 0 0 1-8.5 3.5L3 10" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 3.2V6h-2.8M3 12.8V10h2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const SVG_VAULT = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.2 4.2a1 1 0 0 1 1-1h3l1.4 1.5h5.2a1 1 0 0 1 1 1v6.1a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2z" stroke-linejoin="round"/><path d="M8 7.2v3.6M6.5 9.3L8 10.8l1.5-1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 const FACTO_VERSION = 'v0.1.0';
 const PAIRING_TOKEN_KEY = 'facto.pairingToken';
@@ -254,6 +258,7 @@ const ui = {
   taskLiveDiff: null,
   taskCreatedPrs: {}, // taskId -> { prUrl, prNumber, branch }
   tasteProposal: null,
+  memLoopResult: { kind: null, data: null, loading: false, projectId: null },
   offlineError: null,
   authRequired: false,
   integrations: null, // { github: {...}, jira: {...} }
@@ -3200,6 +3205,348 @@ function openCreatePrModal(taskId) {
   }
 }
 
+function formatMemConfidence(val) {
+  if (val === null || val === undefined || val === '') return '';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return String(val);
+  const pct = n <= 1 ? Math.round(n * 100) : Math.round(n);
+  return `${pct}%`;
+}
+
+function formatMemSimilarity(val) {
+  if (val === null || val === undefined || val === '') return '';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return String(val);
+  const pct = n <= 1 ? Math.round(n * 100) : Math.round(n);
+  return `${pct}% match`;
+}
+
+function runMemoryLoopRequest(kind, endpoint, body, { onSuccess, refreshBootstrap = false } = {}) {
+  const projectId = ui.activeProjectId;
+  if (!projectId || ui.memLoopResult.loading) return;
+  ui.memLoopResult = {
+    kind,
+    data: ui.memLoopResult.kind === kind && ui.memLoopResult.projectId === projectId ? ui.memLoopResult.data : null,
+    loading: true,
+    projectId,
+  };
+  render();
+  void api(endpoint, {
+    method: 'POST',
+    body: JSON.stringify({ projectId, ...body }),
+  })
+    .then(async (res) => {
+      ui.memLoopResult = { kind, data: res, loading: false, projectId };
+      if (onSuccess) onSuccess(res);
+      if (refreshBootstrap) {
+        await loadBootstrap();
+      } else {
+        render();
+      }
+    })
+    .catch((err) => {
+      ui.memLoopResult = {
+        ...ui.memLoopResult,
+        loading: false,
+        kind: ui.memLoopResult.data ? ui.memLoopResult.kind : null,
+        projectId: ui.memLoopResult.data ? ui.memLoopResult.projectId : null,
+      };
+      toast(err.message || 'Memory Loop action failed', 'warn');
+      render();
+    });
+}
+
+function renderMemoryLoopResult(activeProjectId) {
+  const state = ui.memLoopResult;
+  if (!state || !state.kind || state.projectId !== activeProjectId) return '';
+
+  const labelMap = {
+    reflect: 'Reflect Tasks',
+    meditate: 'Meditate Audit',
+    ruminate: 'Ruminate History',
+    export: 'Obsidian Vault Export',
+  };
+  const title = labelMap[state.kind] || 'Result';
+
+  if (state.loading && !state.data) {
+    return `
+      <div class="mem-loop-result">
+        <div class="mem-loop-result-head">
+          <div class="row">
+            <strong>${esc(title)}</strong>
+            <span class="subtle" style="font-size:11.5px;">Running...</span>
+          </div>
+          <button class="btn ghost" data-action="mem-loop-dismiss" type="button">Dismiss</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const data = state.data;
+  if (!data) return '';
+
+  let bodyHtml = '';
+  let headActionsHtml = '';
+  let metaHtml = '';
+
+  if (state.kind === 'reflect') {
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    const savedCount = Array.isArray(data.savedCards) ? data.savedCards.length : Number(data.savedCards || 0);
+    const scanned = Number(data.tasksScanned || 0);
+    metaHtml = `
+      <span class="tag font-mono">${scanned} task${scanned === 1 ? '' : 's'} scanned</span>
+      <span class="tag font-mono">${candidates.length} candidate${candidates.length === 1 ? '' : 's'}</span>
+      ${savedCount > 0 ? `<span class="tag ok font-mono">${savedCount} saved</span>` : ''}
+    `;
+    if (candidates.length > 0 && savedCount === 0) {
+      headActionsHtml = `<button class="btn primary" data-action="mem-reflect-save" type="button" ${state.loading ? 'disabled' : ''}>Save All Lessons</button>`;
+    }
+    bodyHtml =
+      candidates.length === 0
+        ? '<div class="muted" style="font-size:12px;">No new durable lessons extracted from scanned tasks.</div>'
+        : candidates
+            .map((c) => {
+              const conf = formatMemConfidence(c.confidence);
+              return `
+                <div class="flat-table-row">
+                  <div style="flex:1;min-width:220px;">
+                    <div class="row wrap" style="margin-bottom:4px;">
+                      <span class="tag accent">${esc(c.tier || 'architecture')}</span>
+                      ${c.sourceRef ? `<span class="tag font-mono">${esc(c.sourceRef)}</span>` : ''}
+                      ${conf ? `<span class="tag font-mono">${esc(conf)}</span>` : ''}
+                    </div>
+                    <div class="mem-loop-text">${esc(c.text)}</div>
+                    ${c.reason ? `<div class="subtle mem-loop-sub">${esc(c.reason)}</div>` : ''}
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+  } else if (state.kind === 'meditate') {
+    const duplicates = Array.isArray(data.duplicates) ? data.duplicates : [];
+    const contradictions = Array.isArray(data.contradictions) ? data.contradictions : [];
+    const stale = Array.isArray(data.stale) ? data.stale : [];
+    const skillOverlaps = Array.isArray(data.skillOverlaps) ? data.skillOverlaps : [];
+    const totalActive = Number(data.totalActive || 0);
+    const prunedCount = Number(data.prunedCount || 0);
+
+    metaHtml = `
+      <span class="tag font-mono">${totalActive} active</span>
+      <span class="tag font-mono ${duplicates.length > 0 ? 'warn' : ''}">Duplicates ${duplicates.length}</span>
+      <span class="tag font-mono ${contradictions.length > 0 ? 'err' : ''}">Contradictions ${contradictions.length}</span>
+      <span class="tag font-mono ${stale.length > 0 ? 'warn' : ''}">Stale ${stale.length}</span>
+      <span class="tag font-mono ${skillOverlaps.length > 0 ? 'accent' : ''}">Skill Overlaps ${skillOverlaps.length}</span>
+      ${prunedCount > 0 ? `<span class="tag ok font-mono">Pruned ${prunedCount}</span>` : ''}
+    `;
+    if (duplicates.length > 0) {
+      headActionsHtml = `<button class="btn danger" data-action="mem-meditate-prune" type="button" ${state.loading ? 'disabled' : ''}>Prune Exact Duplicates</button>`;
+    }
+
+    const sections = [];
+    if (duplicates.length > 0) {
+      sections.push(`
+        <div class="mem-loop-group">
+          <div class="mem-loop-group-title">Duplicates (${duplicates.length})</div>
+          ${duplicates
+            .map(
+              (d) => `
+            <div class="flat-table-row">
+              <div style="flex:1;min-width:220px;">
+                <div class="row wrap" style="margin-bottom:4px;">
+                  ${d.similarity !== undefined ? `<span class="tag warn font-mono">${esc(formatMemSimilarity(d.similarity))}</span>` : ''}
+                  <span class="tag ok font-mono">keep ${esc(d.keepId)}</span>
+                  <span class="tag err font-mono">drop ${esc(d.duplicateId)}</span>
+                </div>
+                <div class="mem-loop-text">${esc(d.keepText)}</div>
+                ${d.duplicateText ? `<div class="subtle mem-loop-sub">Duplicate: ${esc(d.duplicateText)}</div>` : ''}
+              </div>
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      `);
+    }
+    if (contradictions.length > 0) {
+      sections.push(`
+        <div class="mem-loop-group">
+          <div class="mem-loop-group-title">Contradictions (${contradictions.length})</div>
+          ${contradictions
+            .map(
+              (c) => `
+            <div class="flat-table-row">
+              <div style="flex:1;min-width:220px;">
+                <div class="row wrap" style="margin-bottom:4px;">
+                  <span class="tag err font-mono">${esc(c.cardAId)}</span>
+                  <span class="subtle" style="font-size:11px;">vs</span>
+                  <span class="tag err font-mono">${esc(c.cardBId)}</span>
+                  ${
+                    Array.isArray(c.sharedTerms) && c.sharedTerms.length > 0
+                      ? c.sharedTerms.map((term) => `<span class="tag font-mono">${esc(term)}</span>`).join('')
+                      : ''
+                  }
+                </div>
+                ${c.reason ? `<div class="subtle mem-loop-sub" style="margin-bottom:3px;">${esc(c.reason)}</div>` : ''}
+                <div class="mem-loop-text">${esc(c.textA)}</div>
+                <div class="mem-loop-text subtle" style="margin-top:2px;">${esc(c.textB)}</div>
+              </div>
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      `);
+    }
+    if (stale.length > 0) {
+      sections.push(`
+        <div class="mem-loop-group">
+          <div class="mem-loop-group-title">Stale (${stale.length})</div>
+          ${stale
+            .map(
+              (s) => `
+            <div class="flat-table-row">
+              <div style="flex:1;min-width:220px;">
+                <div class="row wrap" style="margin-bottom:4px;">
+                  <span class="tag warn font-mono">${esc(s.id)}</span>
+                </div>
+                <div class="mem-loop-text">${esc(s.text)}</div>
+                ${s.reason ? `<div class="subtle mem-loop-sub">${esc(s.reason)}</div>` : ''}
+              </div>
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      `);
+    }
+    if (skillOverlaps.length > 0) {
+      sections.push(`
+        <div class="mem-loop-group">
+          <div class="mem-loop-group-title">Skill Overlaps (${skillOverlaps.length})</div>
+          ${skillOverlaps
+            .map(
+              (o) => `
+            <div class="flat-table-row">
+              <div class="row wrap">
+                <span class="tag accent font-mono">${esc(o.skillAId)}</span>
+                <span class="subtle" style="font-size:11px;">overlaps</span>
+                <span class="tag accent font-mono">${esc(o.skillBId)}</span>
+                ${o.similarity !== undefined ? `<span class="tag font-mono">${esc(formatMemSimilarity(o.similarity))}</span>` : ''}
+              </div>
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      `);
+    }
+
+    bodyHtml =
+      sections.length === 0
+        ? '<div class="muted" style="font-size:12px;">Audit clean — no duplicates, contradictions, stale rules, or skill overlaps found.</div>'
+        : sections.join('');
+  } else if (state.kind === 'ruminate') {
+    const patterns = Array.isArray(data.patterns) ? data.patterns : [];
+    const savedCount = Array.isArray(data.savedCards) ? data.savedCards.length : Number(data.savedCards || 0);
+    const msgScanned = Number(data.messagesScanned || 0);
+    const evScanned = Number(data.eventsScanned || 0);
+
+    metaHtml = `
+      <span class="tag font-mono">${msgScanned} msg${msgScanned === 1 ? '' : 's'}</span>
+      <span class="tag font-mono">${evScanned} event${evScanned === 1 ? '' : 's'}</span>
+      <span class="tag font-mono">${patterns.length} pattern${patterns.length === 1 ? '' : 's'}</span>
+      ${savedCount > 0 ? `<span class="tag ok font-mono">${savedCount} saved</span>` : ''}
+    `;
+    if (patterns.length > 0 && savedCount === 0) {
+      headActionsHtml = `<button class="btn primary" data-action="mem-ruminate-save" type="button" ${state.loading ? 'disabled' : ''}>Save Patterns</button>`;
+    }
+    bodyHtml =
+      patterns.length === 0
+        ? '<div class="muted" style="font-size:12px;">No repeated correction patterns detected in history.</div>'
+        : patterns
+            .map((p) => {
+              const conf = formatMemConfidence(p.confidence);
+              const sources = Array.isArray(p.sampleSources) ? p.sampleSources : [];
+              return `
+                <div class="flat-table-row">
+                  <div style="flex:1;min-width:220px;">
+                    <div class="row wrap" style="margin-bottom:4px;">
+                      <span class="tag accent">${esc(p.tier || 'taste')}</span>
+                      <span class="tag font-mono">${Number(p.count || 0)}x</span>
+                      ${conf ? `<span class="tag font-mono">${esc(conf)}</span>` : ''}
+                    </div>
+                    <div class="mem-loop-text">${esc(p.text)}</div>
+                    ${
+                      sources.length > 0
+                        ? `<div class="subtle mem-loop-sub font-mono">${sources.map((src) => esc(src)).join(' · ')}</div>`
+                        : ''
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+  } else if (state.kind === 'export') {
+    const fileCount = Number(data.fileCount ?? (Array.isArray(data.files) ? data.files.length : 0));
+    const indexPath = data.indexPath || (data.outputDir ? `${data.outputDir}/index.md` : '.factory/brain/index.md');
+    metaHtml = `<span class="tag ok font-mono">${fileCount} file${fileCount === 1 ? '' : 's'} exported</span>`;
+    bodyHtml = `
+      <div class="flat-table-row">
+        <div style="flex:1;min-width:220px;">
+          <div class="mem-loop-text">
+            Vault index: <code class="cli-cmd-code">${esc(indexPath)}</code>
+          </div>
+          ${
+            data.outputDir
+              ? `<div class="subtle mem-loop-sub font-mono">${esc(data.outputDir)}</div>`
+              : ''
+          }
+        </div>
+        <button class="btn" data-copy-text="${esc(indexPath)}" type="button">Copy Path</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="mem-loop-result">
+      <div class="mem-loop-result-head">
+        <div class="row wrap">
+          <strong>${esc(title)}</strong>
+          ${metaHtml}
+          ${state.loading ? '<span class="subtle" style="font-size:11.5px;">Updating...</span>' : ''}
+        </div>
+        <div class="row">
+          ${headActionsHtml}
+          <button class="btn ghost" data-action="mem-loop-dismiss" type="button">Dismiss</button>
+        </div>
+      </div>
+      <div class="mem-loop-result-body">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function renderMemoryLoopSection() {
+  const activeProjectId = ui.activeProjectId;
+  const disabled = !activeProjectId || ui.memLoopResult.loading;
+  const disAttr = disabled ? 'disabled' : '';
+  return `
+    <section class="settings-section">
+      <div class="mem-loop-header">
+        <h2>Memory Loop &amp; Vault</h2>
+        <p class="mem-loop-subtitle">Extract durable lessons, audit duplicates/contradictions, mine repeated corrections, or export a read-only Obsidian vault.</p>
+      </div>
+      <div class="row wrap mem-loop-actions">
+        <button class="btn" data-action="mem-reflect" type="button" ${disAttr}>${SVG_REFLECT}<span>Reflect Tasks</span></button>
+        <button class="btn" data-action="mem-meditate" type="button" ${disAttr}>${SVG_MEDITATE}<span>Meditate (Audit)</span></button>
+        <button class="btn" data-action="mem-ruminate" type="button" ${disAttr}>${SVG_RUMINATE}<span>Ruminate History</span></button>
+        <button class="btn" data-action="mem-export-brain" type="button" ${disAttr}>${SVG_VAULT}<span>Export Obsidian Vault</span></button>
+      </div>
+      ${!activeProjectId ? '<div class="subtle" style="font-size:11.5px;">Connect a repository to run Memory Loop actions.</div>' : ''}
+      ${renderMemoryLoopResult(activeProjectId)}
+    </section>
+  `;
+}
+
 function renderSettingsPage() {
   const clis = ui.data.detectedClis || [];
   const models = ui.data.availableModels || [];
@@ -3420,6 +3767,7 @@ function renderSettingsPage() {
           </div>
         </form>
       </section>
+      ${renderMemoryLoopSection()}
       <section class="settings-section">
         <h2>Active Memory Rules (${memories.length})</h2>
         ${
@@ -4664,6 +5012,88 @@ document.addEventListener('click', (e) => {
   if (action === 'open-settings-memory') {
     ui.page = { kind: 'settings' };
     ui.settingsTab = 'memory';
+    render();
+    return;
+  }
+  if (action === 'mem-reflect') {
+    runMemoryLoopRequest('reflect', '/api/memory/reflect', { save: false }, {
+      onSuccess: (res) => {
+        const count = Array.isArray(res.candidates) ? res.candidates.length : 0;
+        toast(`Extracted ${count} lesson candidate${count === 1 ? '' : 's'}`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-reflect-save') {
+    runMemoryLoopRequest('reflect', '/api/memory/reflect', { save: true }, {
+      refreshBootstrap: true,
+      onSuccess: (res) => {
+        const saved = Array.isArray(res.savedCards) ? res.savedCards.length : Number(res.savedCards || 0);
+        toast(`Saved ${saved} lesson${saved === 1 ? '' : 's'} to Mega Memory`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-meditate') {
+    runMemoryLoopRequest('meditate', '/api/memory/meditate', { apply: false }, {
+      onSuccess: (res) => {
+        const dups = Array.isArray(res.duplicates) ? res.duplicates.length : 0;
+        const contras = Array.isArray(res.contradictions) ? res.contradictions.length : 0;
+        toast(`Audit complete: ${dups} duplicate${dups === 1 ? '' : 's'}, ${contras} contradiction${contras === 1 ? '' : 's'}`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-meditate-prune') {
+    const dupCount = Array.isArray(ui.memLoopResult.data?.duplicates) ? ui.memLoopResult.data.duplicates.length : 0;
+    if (dupCount === 0 || !ui.activeProjectId) return;
+    void showConfirmDialog({
+      title: 'Prune Exact Duplicates?',
+      message: `Remove ${dupCount} duplicate memory rule${dupCount === 1 ? '' : 's'} and keep the primary rule for each match?`,
+      confirmLabel: 'Prune Duplicates',
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      runMemoryLoopRequest('meditate', '/api/memory/meditate', { apply: true }, {
+        refreshBootstrap: true,
+        onSuccess: (res) => {
+          const pruned = Number(res.prunedCount || 0);
+          toast(`Pruned ${pruned} duplicate memory rule${pruned === 1 ? '' : 's'}`);
+        },
+      });
+    });
+    return;
+  }
+  if (action === 'mem-ruminate') {
+    runMemoryLoopRequest('ruminate', '/api/memory/ruminate', { save: false }, {
+      onSuccess: (res) => {
+        const count = Array.isArray(res.patterns) ? res.patterns.length : 0;
+        toast(`Found ${count} repeated correction pattern${count === 1 ? '' : 's'}`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-ruminate-save') {
+    runMemoryLoopRequest('ruminate', '/api/memory/ruminate', { save: true }, {
+      refreshBootstrap: true,
+      onSuccess: (res) => {
+        const saved = Array.isArray(res.savedCards) ? res.savedCards.length : Number(res.savedCards || 0);
+        toast(`Saved ${saved} pattern${saved === 1 ? '' : 's'} to Mega Memory`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-export-brain') {
+    runMemoryLoopRequest('export', '/api/memory/export-brain', { includePrinciples: true }, {
+      onSuccess: (res) => {
+        const count = Number(res.fileCount ?? (Array.isArray(res.files) ? res.files.length : 0));
+        toast(`Exported ${count} Obsidian vault file${count === 1 ? '' : 's'}`);
+      },
+    });
+    return;
+  }
+  if (action === 'mem-loop-dismiss') {
+    ui.memLoopResult = { kind: null, data: null, loading: false, projectId: null };
     render();
     return;
   }

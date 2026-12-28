@@ -34,6 +34,7 @@ import {
   updateGithubConfig,
   updateJiraConfig,
 } from '../integrations/index.ts';
+import { reflectProjectMemory, meditateProjectMemory, ruminateProjectHistory, exportBrainVault } from '../pm/memory-loop.ts';
 import { PmRouter } from '../pm/pm-router.ts';
 import { ProcessSupervisor } from '../process/supervisor.ts';
 import { SdlcEngine, createDefaultPipelineConfig, type BuiltinPipelinePreset } from '../sdlc/engine.ts';
@@ -1396,6 +1397,102 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           store.upsertMemoryCard(card);
           broadcast('state.changed', { reason: 'memory.created' });
           sendJson(res, 201, { card });
+          return;
+        }
+        if (pathname === '/api/memory/reflect' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const projects = store.listProjects();
+          const rawProjectId = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : '';
+          const project = rawProjectId ? projects.find((p) => p.id === rawProjectId) : projects[0];
+          if (!project) {
+            return sendJson(res, 400, { error: rawProjectId ? `Project not found: ${rawProjectId}` : 'No project available' });
+          }
+          const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim() : undefined;
+          if (taskId) {
+            const task = store.getTask(taskId);
+            if (!task) {
+              return sendJson(res, 404, { error: `Task not found: ${taskId}` });
+            }
+          }
+          const result = reflectProjectMemory(store, {
+            projectId: project.id,
+            taskId,
+            save: Boolean(body.save),
+          });
+          if (result.savedCards.length > 0) {
+            broadcast('state.changed', { reason: 'memory.reflected', projectId: project.id });
+          }
+          sendJson(res, 200, result);
+          return;
+        }
+        if (pathname === '/api/memory/meditate' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const projects = store.listProjects();
+          const rawProjectId = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : '';
+          const project = rawProjectId ? projects.find((p) => p.id === rawProjectId) : projects[0];
+          if (!project) {
+            return sendJson(res, 400, { error: rawProjectId ? `Project not found: ${rawProjectId}` : 'No project available' });
+          }
+          const result = meditateProjectMemory(store, {
+            projectId: project.id,
+            apply: Boolean(body.apply),
+          });
+          if (result.prunedCount > 0) {
+            broadcast('state.changed', { reason: 'memory.meditated', projectId: project.id });
+          }
+          sendJson(res, 200, result);
+          return;
+        }
+        if (pathname === '/api/memory/ruminate' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const projects = store.listProjects();
+          const rawProjectId = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : '';
+          const project = rawProjectId ? projects.find((p) => p.id === rawProjectId) : projects[0];
+          if (!project) {
+            return sendJson(res, 400, { error: rawProjectId ? `Project not found: ${rawProjectId}` : 'No project available' });
+          }
+          const result = ruminateProjectHistory(store, {
+            projectId: project.id,
+            save: Boolean(body.save),
+          });
+          if (result.savedCards.length > 0) {
+            broadcast('state.changed', { reason: 'memory.ruminated', projectId: project.id });
+          }
+          sendJson(res, 200, result);
+          return;
+        }
+        if (pathname === '/api/memory/export-brain' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (body.subdir !== undefined && body.subdir !== null) {
+            if (typeof body.subdir !== 'string') {
+              return sendJson(res, 400, { error: 'Invalid subdir: must be a string' });
+            }
+            const rawSubdir = body.subdir.trim();
+            if (rawSubdir) {
+              const normalized = rawSubdir.replace(/\\/g, '/');
+              if (
+                rawSubdir.includes('\0') ||
+                path.isAbsolute(rawSubdir) ||
+                normalized.startsWith('/') ||
+                normalized.includes('..') ||
+                normalized !== '.factory/brain'
+              ) {
+                return sendJson(res, 400, { error: 'Invalid subdir: arbitrary paths and traversal are not allowed' });
+              }
+            }
+          }
+          const projects = store.listProjects();
+          const rawProjectId = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : '';
+          const project = rawProjectId ? projects.find((p) => p.id === rawProjectId) : projects[0];
+          if (!project) {
+            return sendJson(res, 400, { error: rawProjectId ? `Project not found: ${rawProjectId}` : 'No project available' });
+          }
+          const result = exportBrainVault(store, {
+            projectId: project.id,
+            repoRoot: project.repoPath,
+            includePrinciples: body.includePrinciples === undefined ? undefined : Boolean(body.includePrinciples),
+          });
+          sendJson(res, 200, result);
           return;
         }
         const memMatch = pathname.match(/^\/api\/memory\/([^/]+)$/);

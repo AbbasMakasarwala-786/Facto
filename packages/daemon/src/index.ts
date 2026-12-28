@@ -18,6 +18,7 @@ export * from './context/prompt-packer.ts';
 export * from './pm/pm-router.ts';
 export * from './pm/product-studio.ts';
 export * from './pm/mcp-server.ts';
+export * from './pm/memory-loop.ts';
 export * from './sdlc/pre-gate.ts';
 export * from './sdlc/merge-queue.ts';
 export * from './sdlc/engine.ts';
